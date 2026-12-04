@@ -1,0 +1,5 @@
+{
+  "name": "Radyotvonline Stream Monitor",
+  "description": "radio stream monitoring tool with silence detection and automated alarms.",
+  "requestFramePermissions": []
+}

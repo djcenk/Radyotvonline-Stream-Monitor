@@ -1,0 +1,91 @@
+{
+  "users": [
+    {
+      "id": "admin_1776637498793",
+      "email": "cenkelgin@gmail.com",
+      "password": "$2b$10$wpsZLdqzBWB3DHakwIQhQOKuqul.EzA0Jfrjj0aH.9iDpVEpAqaYy",
+      "role": "admin",
+      "monitorLimit": 100
+    }
+  ],
+  "streams": [
+    {
+      "id": "1776639647878_7eza2",
+      "userId": "admin_1776637498793",
+      "name": "alem fm",
+      "url": "https://officialbestfm.radyotvonline.net/bestfmofficial",
+      "interval": 60,
+      "sampleDuration": 5,
+      "volumeThreshold": -50,
+      "failureThreshold": 1,
+      "alertSettings": {
+        "pushover": {
+          "contactIds": [],
+          "enabled": false
+        },
+        "email": {
+          "contactIds": [],
+          "enabled": false
+        },
+        "whatsapp": {
+          "contactIds": [],
+          "enabled": true
+        }
+      },
+      "status": "offline",
+      "created_at": "2026-04-19T23:00:47.878Z",
+      "lastChecked": "2026-04-19T23:04:04.553Z",
+      "lastError": "ffmpeg exited with code 1: /app/applet/temp_1776639647878_7eza2.bin: Invalid argument\n",
+      "failureCount": 5,
+      "lastAlertSent": "2026-04-19T23:00:48.557Z",
+      "forceCheck": false,
+      "paused": false
+    }
+  ],
+  "contacts": [],
+  "settings": {
+    "ffmpegPath": "/app/applet/node_modules/ffmpeg-static/ffmpeg",
+    "ffprobePath": "/app/applet/node_modules/ffprobe-static/bin/linux/x64/ffprobe"
+  },
+  "logs": [
+    {
+      "id": "1776639648558_6jnzu",
+      "type": "alert",
+      "message": "🚨 ALERT: Stream \"alem fm\" is OFFLINE!\nTime: 2026-04-19T23:00:48.557Z\nURL: https://alemfm.radyotvonline.net/alemfmaac",
+      "streamId": "1776639647878_7eza2",
+      "streamName": "alem fm",
+      "timestamp": "2026-04-19T23:00:48.558Z"
+    },
+    {
+      "id": "1776639022815_ndtpf",
+      "type": "alert",
+      "message": "🚨 ALERT: Stream \"Alem fm\" is OFFLINE!\nTime: 2026-04-19T22:50:22.815Z\nURL: https://alemfm.radyotvonline.net/alemfmaac",
+      "streamId": "1776637557622",
+      "streamName": "Alem fm",
+      "timestamp": "2026-04-19T22:50:22.815Z"
+    },
+    {
+      "id": "1776638100356_3aeo1",
+      "type": "recovery",
+      "message": "✅ RESOLVED: Stream \"Alem fm\" is RESOLVED!\nTime: 2026-04-19T22:35:00.356Z\nURL: https://alemfm.radyotvonline.net/alemfmaac",
+      "streamId": "1776637557622",
+      "streamName": "Alem fm",
+      "timestamp": "2026-04-19T22:35:00.356Z"
+    },
+    {
+      "id": "1776638094390_qy36j",
+      "type": "recovery",
+      "message": "✅ RESOLVED: Stream \"Alem fm\" is RESOLVED!\nTime: 2026-04-19T22:34:54.390Z\nURL: https://alemfm.radyotvonline.net/alemfmaac",
+      "streamId": "1776637557622",
+      "streamName": "Alem fm",
+      "timestamp": "2026-04-19T22:34:54.390Z"
+    },
+    {
+      "id": "1776637809967",
+      "type": "alert",
+      "message": "🚨 ALERT: Stream \"Alem fm\" is OFFLINE!\nTime: 2026-04-19T22:30:09.966Z\nURL: https://alemfm.radyotvonline.net/alemfmaac",
+      "streamId": "1776637557622",
+      "timestamp": "2026-04-19T22:30:09.967Z"
+    }
+  ]
+}
