@@ -153,7 +153,7 @@ const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: "2mb" }));
 
 // Traefik keeps the /monitor prefix. Rewrite it so existing /api routes and dist assets match.
 app.use((req, _res, next) => {
@@ -1481,6 +1481,325 @@ app.post("/api/settings", authenticateToken, isAdmin, async (req, res) => {
     refreshGlobalSettings();
     checkFfmpeg();
     res.json({ success: true });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Backup: Export & Import All Settings (Global Settings, Alert Contacts, Streams)
+app.get("/api/backup/export", authenticateToken, (req: any, res) => {
+  try {
+    const isUserAdmin = req.user?.role === "admin";
+    const userId = req.user.id.toString();
+
+    const contacts = (isUserAdmin
+      ? db.contacts
+      : db.contacts.filter((c: any) => c.userId?.toString() === userId)
+    ).map((c: any) => ({
+      id: c.id.toString(),
+      userId: c.userId?.toString() || userId,
+      name: String(c.name || ""),
+      email: String(c.email || ""),
+      pushoverKey: String(c.pushoverKey || ""),
+      whatsappNumber: String(c.whatsappNumber || ""),
+      created_at: c.created_at || new Date().toISOString(),
+    }));
+
+    const streamsToExport = (isUserAdmin
+      ? db.streams
+      : db.streams.filter((s: any) => s.userId?.toString() === userId)
+    ).map((s: any) => ({
+      id: s.id.toString(),
+      userId: s.userId?.toString() || userId,
+      name: String(s.name || ""),
+      url: String(s.url || ""),
+      interval: Number(s.interval) || 60,
+      sampleDuration: Number(s.sampleDuration) || 5,
+      volumeThreshold: s.volumeThreshold ?? -50,
+      blackScreenDetection: s.blackScreenDetection !== false,
+      blackThreshold: s.blackThreshold ?? 90,
+      failureThreshold: Number(s.failureThreshold) || 1,
+      alertSettings: s.alertSettings || {},
+      paused: Boolean(s.paused),
+      created_at: s.created_at || new Date().toISOString(),
+    }));
+
+    const payload: any = {
+      schemaVersion: 1,
+      exportedAt: new Date().toISOString(),
+      scope: isUserAdmin ? "full" : "user",
+      contacts,
+      streams: streamsToExport,
+    };
+
+    if (isUserAdmin) {
+      payload.settings = db.settings || {};
+    }
+
+    res.json(payload);
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post("/api/backup/import", authenticateToken, async (req: any, res) => {
+  try {
+    const body = req.body;
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return res.status(400).json({ error: "Invalid backup payload" });
+    }
+
+    const isUserAdmin = req.user?.role === "admin";
+    const reqUserId = req.user.id.toString();
+    const mode: "merge" | "replace" = body.mode === "replace" ? "replace" : "merge";
+    const includeSettings = body.includeSettings !== false;
+    const includeContacts = body.includeContacts !== false;
+    const includeStreams = body.includeStreams !== false;
+
+    const rawContacts = includeContacts && Array.isArray(body.contacts) ? body.contacts : [];
+    const rawStreams = includeStreams && Array.isArray(body.streams) ? body.streams : [];
+
+    if (rawContacts.length > 500 || rawStreams.length > 500) {
+      return res.status(400).json({ error: "Backup exceeds maximum 500 contacts or streams" });
+    }
+
+    const clampNum = (val: any, fallback: number, min: number, max: number) => {
+      const n = Number(val);
+      if (!Number.isFinite(n)) return fallback;
+      return Math.min(max, Math.max(min, n));
+    };
+
+    const isValidStreamUrl = (url: any) => {
+      if (typeof url !== "string") return false;
+      const trimmed = url.trim();
+      return /^(https?|rtsps?|rtmp):\/\/\S+$/i.test(trimmed);
+    };
+
+    // Check monitor limit for non-admin users before mutating
+    if (!isUserAdmin && includeStreams && rawStreams.length > 0) {
+      const userRecord = db.users.find((u: any) => u.id.toString() === reqUserId);
+      const monitorLimit = Number(userRecord?.monitorLimit) || 5;
+      const existingOwnedIds = new Set(
+        mode === "replace"
+          ? []
+          : db.streams.filter((s: any) => s.userId?.toString() === reqUserId).map((s: any) => s.id.toString())
+      );
+      let projectedCount = existingOwnedIds.size;
+      for (const s of rawStreams) {
+        if (!s || typeof s !== "object" || !isValidStreamUrl(s.url)) continue;
+        const sid = typeof s.id === "string" && s.id.trim() ? s.id.trim() : "";
+        if (!sid || !existingOwnedIds.has(sid)) {
+          projectedCount++;
+        }
+      }
+      if (projectedCount > monitorLimit) {
+        return res.status(400).json({ error: `Import exceeds your monitor limit (${monitorLimit})` });
+      }
+    }
+
+    // 1. Import Global Settings (Admin only)
+    let settingsUpdated = false;
+    if (isUserAdmin && includeSettings && body.settings && typeof body.settings === "object" && !Array.isArray(body.settings)) {
+      const src = body.settings;
+      const nextSettings: any = { ...(db.settings || {}) };
+
+      if (typeof src.ffmpegPath === "string" && src.ffmpegPath.trim()) {
+        nextSettings.ffmpegPath = src.ffmpegPath.trim();
+      }
+      if (typeof src.ffprobePath === "string" && src.ffprobePath.trim()) {
+        nextSettings.ffprobePath = src.ffprobePath.trim();
+      }
+      if (typeof src.pushoverAppToken === "string") {
+        nextSettings.pushoverAppToken = src.pushoverAppToken;
+      }
+      if (src.smtp && typeof src.smtp === "object" && !Array.isArray(src.smtp)) {
+        nextSettings.smtp = {
+          host: typeof src.smtp.host === "string" ? src.smtp.host : (nextSettings.smtp?.host || ""),
+          port: clampNum(src.smtp.port, nextSettings.smtp?.port || 587, 1, 65535),
+          user: typeof src.smtp.user === "string" ? src.smtp.user : (nextSettings.smtp?.user || ""),
+          pass: typeof src.smtp.pass === "string" ? src.smtp.pass : (nextSettings.smtp?.pass || ""),
+        };
+      }
+      if (src.twilio && typeof src.twilio === "object" && !Array.isArray(src.twilio)) {
+        nextSettings.twilio = {
+          accountSid: typeof src.twilio.accountSid === "string" ? src.twilio.accountSid : (nextSettings.twilio?.accountSid || ""),
+          authToken: typeof src.twilio.authToken === "string" ? src.twilio.authToken : (nextSettings.twilio?.authToken || ""),
+          fromNumber: typeof src.twilio.fromNumber === "string" ? src.twilio.fromNumber : (nextSettings.twilio?.fromNumber || ""),
+          whatsappTemplate: typeof src.twilio.whatsappTemplate === "string" ? src.twilio.whatsappTemplate : (nextSettings.twilio?.whatsappTemplate || ""),
+          whatsappContentSid: typeof src.twilio.whatsappContentSid === "string" ? src.twilio.whatsappContentSid : (nextSettings.twilio?.whatsappContentSid || ""),
+        };
+      }
+
+      db.settings = nextSettings;
+      settingsUpdated = true;
+    }
+
+    // 2. Import Alert Contacts
+    const contactIdMap = new Map<string, string>();
+    let importedContactsCount = 0;
+
+    if (includeContacts && Array.isArray(body.contacts)) {
+      if (mode === "replace") {
+        db.contacts = isUserAdmin
+          ? []
+          : db.contacts.filter((c: any) => c.userId?.toString() !== reqUserId);
+      }
+
+      for (const raw of rawContacts) {
+        if (!raw || typeof raw !== "object") continue;
+        const name = typeof raw.name === "string" ? raw.name.trim() : "";
+        if (!name) continue;
+
+        const originalId = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : "";
+        const targetUserId = isUserAdmin && typeof raw.userId === "string" && raw.userId.trim()
+          ? raw.userId.trim()
+          : reqUserId;
+
+        const existingIdx = originalId
+          ? db.contacts.findIndex((c: any) => c.id.toString() === originalId)
+          : -1;
+
+        const canUpdateExisting =
+          existingIdx !== -1 &&
+          (isUserAdmin || db.contacts[existingIdx].userId?.toString() === reqUserId);
+
+        const cleanFields = {
+          name,
+          email: typeof raw.email === "string" ? raw.email.trim() : "",
+          pushoverKey: typeof raw.pushoverKey === "string" ? raw.pushoverKey.trim() : "",
+          whatsappNumber: typeof raw.whatsappNumber === "string" ? raw.whatsappNumber.trim() : "",
+        };
+
+        if (canUpdateExisting) {
+          db.contacts[existingIdx] = {
+            ...db.contacts[existingIdx],
+            ...cleanFields,
+          };
+          contactIdMap.set(originalId, db.contacts[existingIdx].id.toString());
+        } else {
+          const finalId =
+            originalId && existingIdx === -1
+              ? originalId
+              : `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+          db.contacts.push({
+            id: finalId,
+            userId: targetUserId,
+            ...cleanFields,
+            created_at: typeof raw.created_at === "string" ? raw.created_at : new Date().toISOString(),
+          });
+          if (originalId) contactIdMap.set(originalId, finalId);
+        }
+        importedContactsCount++;
+      }
+    }
+
+    // 3. Import Stream Monitors
+    let importedStreamsCount = 0;
+
+    const remapAlertChannel = (ch: any) => {
+      if (!ch || typeof ch !== "object") return undefined;
+      const rawIds = Array.isArray(ch.contactIds) ? ch.contactIds : [];
+      const mappedIds = rawIds
+        .filter((id: any) => typeof id === "string" && id.trim())
+        .map((id: string) => contactIdMap.get(id) || id);
+      return {
+        contactIds: Array.from(new Set(mappedIds)),
+        enabled: Boolean(ch.enabled),
+      };
+    };
+
+    if (includeStreams && Array.isArray(body.streams)) {
+      if (mode === "replace") {
+        db.streams = isUserAdmin
+          ? []
+          : db.streams.filter((s: any) => s.userId?.toString() !== reqUserId);
+      }
+
+      for (const raw of rawStreams) {
+        if (!raw || typeof raw !== "object") continue;
+        const name = typeof raw.name === "string" ? raw.name.trim() : "";
+        if (!name || !isValidStreamUrl(raw.url)) continue;
+
+        const originalId = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : "";
+        const targetUserId = isUserAdmin && typeof raw.userId === "string" && raw.userId.trim()
+          ? raw.userId.trim()
+          : reqUserId;
+
+        const existingIdx = originalId
+          ? db.streams.findIndex((s: any) => s.id.toString() === originalId)
+          : -1;
+
+        const canUpdateExisting =
+          existingIdx !== -1 &&
+          (isUserAdmin || db.streams[existingIdx].userId?.toString() === reqUserId);
+
+        const paused = Boolean(raw.paused);
+        const alertSrc = raw.alertSettings && typeof raw.alertSettings === "object" ? raw.alertSettings : {};
+        const cleanAlertSettings: any = {};
+        const po = remapAlertChannel(alertSrc.pushover);
+        const em = remapAlertChannel(alertSrc.email);
+        const wa = remapAlertChannel(alertSrc.whatsapp);
+        if (po) cleanAlertSettings.pushover = po;
+        if (em) cleanAlertSettings.email = em;
+        if (wa) cleanAlertSettings.whatsapp = wa;
+
+        const cleanStreamConfig = {
+          name,
+          url: raw.url.trim(),
+          interval: clampNum(raw.interval, 60, 5, 86400),
+          sampleDuration: clampNum(raw.sampleDuration, 5, 1, 30),
+          volumeThreshold: clampNum(raw.volumeThreshold, -50, -100, 0),
+          blackScreenDetection: raw.blackScreenDetection !== false,
+          blackThreshold: clampNum(raw.blackThreshold, 90, 1, 100),
+          failureThreshold: clampNum(raw.failureThreshold, 1, 1, 20),
+          alertSettings: cleanAlertSettings,
+          paused,
+        };
+
+        if (canUpdateExisting) {
+          db.streams[existingIdx] = {
+            ...db.streams[existingIdx],
+            ...cleanStreamConfig,
+            status: paused ? "paused" : db.streams[existingIdx].status || "checking",
+          };
+        } else {
+          const finalId =
+            originalId && existingIdx === -1
+              ? originalId
+              : `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+          db.streams.push({
+            id: finalId,
+            userId: targetUserId,
+            ...cleanStreamConfig,
+            status: paused ? "paused" : "checking",
+            created_at: typeof raw.created_at === "string" ? raw.created_at : new Date().toISOString(),
+          });
+        }
+        importedStreamsCount++;
+      }
+    }
+
+    saveDB();
+    if (settingsUpdated) {
+      validateAndFixSettings();
+      refreshGlobalSettings();
+      checkFfmpeg();
+    }
+    await syncStreams();
+
+    logActivity(
+      "info",
+      `Settings backup imported (${mode}): ${importedContactsCount} contacts, ${importedStreamsCount} streams${settingsUpdated ? ", global settings updated" : ""}`
+    );
+
+    res.json({
+      success: true,
+      imported: {
+        settingsUpdated,
+        contacts: importedContactsCount,
+        streams: importedStreamsCount,
+      },
+    });
   } catch (error: any) {
     res.status(500).json({ error: error.message });
   }
