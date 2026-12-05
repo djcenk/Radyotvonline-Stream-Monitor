@@ -17,6 +17,7 @@ import jwt from "jsonwebtoken";
 import ffmpegPath from "ffmpeg-static";
 import ffprobePath from "ffprobe-static";
 import "dotenv/config";
+import { APP_BASE_PATH } from "./basePath.ts";
 
 if (ffmpegPath) {
   ffmpeg.setFfmpegPath(ffmpegPath);
@@ -145,6 +146,17 @@ const PORT = 3000;
 
 app.use(cors());
 app.use(express.json());
+
+// Traefik keeps the /monitor prefix. Rewrite it so existing /api routes and dist assets match.
+app.use((req, _res, next) => {
+  const prefix = APP_BASE_PATH;
+  if (req.url === prefix || req.url.startsWith(`${prefix}/`) || req.url.startsWith(`${prefix}?`)) {
+    const rest = req.url.slice(prefix.length);
+    req.url = rest.startsWith("/") || rest.startsWith("?") ? rest || "/" : `/${rest}`;
+    if (req.url === "") req.url = "/";
+  }
+  next();
+});
 
 // --- Auth Middleware ---
 const authenticateToken = (req: any, res: any, next: any) => {

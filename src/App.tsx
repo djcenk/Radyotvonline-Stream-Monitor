@@ -45,6 +45,9 @@ import { motion, AnimatePresence } from "motion/react";
 import { cn } from "./lib/utils";
 import { format } from "date-fns";
 import axios from "axios";
+import { APP_BASE_PATH } from "../basePath";
+
+axios.defaults.baseURL = APP_BASE_PATH;
 import {
   AreaChart,
   Area,
