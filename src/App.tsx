@@ -37,7 +37,9 @@ import {
   X,
   UserPlus,
   MessageSquare,
-  Settings
+  Settings,
+  Tv,
+  MonitorOff
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { cn } from "./lib/utils";
@@ -49,6 +51,7 @@ import {
   XAxis,
   YAxis,
   CartesianGrid,
+  ReferenceLine,
   Tooltip as ChartTooltip,
   ResponsiveContainer
 } from 'recharts';
@@ -104,17 +107,25 @@ interface Stream {
   interval: number;
   sampleDuration?: number;
   volumeThreshold?: number;
-  status: "online" | "silent" | "offline" | "checking" | "error" | "paused";
+  blackScreenDetection?: boolean;
+  blackThreshold?: number;
+  status: "online" | "silent" | "black" | "offline" | "checking" | "error" | "paused";
   lastChecked?: string;
   lastError?: string;
   lastVolume?: number;
-  volumeHistory?: { timestamp: string; volume: number }[];
+  lastLeftVolume?: number;
+  lastRightVolume?: number;
+  lastBlackPercent?: number | null;
+  hasVideo?: boolean;
+  volumeHistory?: { timestamp: string; volume: number; leftVolume?: number; rightVolume?: number; blackPercent?: number }[];
   metadata?: {
     codec?: string;
     bitrate?: string;
     format?: string;
     sampleRate?: string;
     channels?: number;
+    videoCodec?: string;
+    resolution?: string;
   };
   alertSettings: AlertSettings;
   lastAlertSent?: string;
@@ -189,6 +200,10 @@ export default function App() {
       await axios.post("/api/whatsapp/init", {}, {
         headers: { Authorization: `Bearer ${token}` }
       });
+      const res = await axios.get("/api/whatsapp/status", {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      setWwbStatus(res.data);
     } catch (e) {}
     setIsWwbLoading(false);
   };
@@ -198,6 +213,7 @@ export default function App() {
       await axios.post("/api/whatsapp/logout", {}, {
         headers: { Authorization: `Bearer ${token}` }
       });
+      setWwbStatus({ status: 'disconnected', hasQr: false, qr: null, loadingPercent: null });
     } catch (e) {}
   };
 
@@ -249,7 +265,12 @@ export default function App() {
   }, [appUser, api]);
 
   const openEdit = (stream: Stream) => {
+    setIsAdding(false);
     setEditingStream(stream);
+  };
+
+  const openAdd = () => {
+    setEditingStream(null);
     setIsAdding(true);
   };
 
@@ -274,15 +295,36 @@ export default function App() {
 
   const handleAddContact = async (data: Omit<NotificationContact, 'id' | 'userId'>) => {
     try {
-      await api.post("/api/contacts", data);
+      const res = await api.post("/api/contacts", data);
+      if (res.data?.contact) {
+        setContacts(prev => [...prev, res.data.contact]);
+      } else {
+        const contactsRes = await api.get("/api/contacts");
+        setContacts(contactsRes.data);
+      }
     } catch (error) {
       console.error("Error adding contact:", error);
+    }
+  };
+
+  const handleUpdateContact = async (id: string, data: Omit<NotificationContact, 'id' | 'userId'>) => {
+    try {
+      const res = await api.put(`/api/contacts/${id}`, data);
+      if (res.data?.contact) {
+        setContacts(prev => prev.map(c => c.id === id ? res.data.contact : c));
+      } else {
+        const contactsRes = await api.get("/api/contacts");
+        setContacts(contactsRes.data);
+      }
+    } catch (error) {
+      console.error("Error updating contact:", error);
     }
   };
 
   const handleDeleteContact = async (id: string) => {
     try {
       await api.delete(`/api/contacts/${id}`);
+      setContacts(prev => prev.filter(c => c.id !== id));
     } catch (error) {
       console.error("Error deleting contact:", error);
     }
@@ -314,9 +356,11 @@ export default function App() {
     localStorage.setItem('theme', theme);
   }, [theme]);
 
-  // Alarm Logic
+  // Alarm Logic — ignore paused streams
   useEffect(() => {
-    const hasIssue = streams.some(s => s.status === "offline" || s.status === "silent" || s.status === "error");
+    const hasIssue = streams.some(
+      s => !s.paused && (s.status === "offline" || s.status === "silent" || s.status === "black" || s.status === "error")
+    );
     if (hasIssue && alarmEnabled) {
       if (audioRef.current) {
         audioRef.current.play().catch(e => console.log("Audio play blocked", e));
@@ -334,6 +378,8 @@ export default function App() {
     try {
       await api.post("/api/streams", data);
       setIsAdding(false);
+      const streamsRes = await api.get("/api/streams");
+      setStreams(streamsRes.data);
     } catch (e) {
       console.error("Add stream error:", e);
     }
@@ -344,6 +390,8 @@ export default function App() {
     try {
       await api.put(`/api/streams/${editingStream.id}`, data);
       setEditingStream(null);
+      const streamsRes = await api.get("/api/streams");
+      setStreams(streamsRes.data);
     } catch (e) {
       console.error("Update stream error:", e);
     }
@@ -353,6 +401,7 @@ export default function App() {
     try {
       await api.delete(`/api/streams/${id}`);
       setStreamToDelete(null);
+      setStreams(prev => prev.filter(s => s.id !== id));
     } catch (e) {
       console.error("Delete stream error:", e);
     }
@@ -360,6 +409,7 @@ export default function App() {
 
   const handleCheckNow = async (id: string) => {
     try {
+      setStreams(prev => prev.map(s => s.id === id ? { ...s, status: "checking" } : s));
       await api.put(`/api/streams/${id}`, { forceCheck: Date.now(), status: "checking" });
     } catch (e) {
       console.error("Force check error:", e);
@@ -368,7 +418,9 @@ export default function App() {
 
   const handleTogglePause = async (id: string, currentPaused: boolean) => {
     try {
-      await api.put(`/api/streams/${id}`, { paused: !currentPaused });
+      const nextPaused = !currentPaused;
+      setStreams(prev => prev.map(s => s.id === id ? { ...s, paused: nextPaused } : s));
+      await api.put(`/api/streams/${id}`, { paused: nextPaused });
     } catch (e) {
       console.error("Toggle pause error:", e);
     }
@@ -376,6 +428,7 @@ export default function App() {
 
   const handleTogglePauseAll = async (pause: boolean) => {
     try {
+      setStreams(prev => prev.map(s => ({ ...s, paused: pause })));
       const promises = streams.map(s => api.put(`/api/streams/${s.id}`, { paused: pause }));
       await Promise.all(promises);
     } catch (e) {
@@ -403,6 +456,7 @@ export default function App() {
     switch (status) {
       case "online": return "text-emerald-500 bg-emerald-500/10 border-emerald-500/20 shadow-emerald-500/5";
       case "silent": return "text-amber-500 bg-amber-500/10 border-amber-500/20 shadow-amber-500/5";
+      case "black": return "text-purple-500 bg-purple-500/10 border-purple-500/20 shadow-purple-500/5";
       case "offline": return "text-rose-500 bg-rose-500/10 border-rose-500/20 shadow-rose-500/5";
       case "checking": return "text-blue-500 bg-blue-500/10 border-blue-500/20";
       case "paused": return "text-slate-400 bg-slate-400/10 border-slate-400/20";
@@ -414,6 +468,7 @@ export default function App() {
     switch (status) {
       case "online": return <CheckCircle2 className="w-4 h-4" />;
       case "silent": return <VolumeX className="w-4 h-4" />;
+      case "black": return <MonitorOff className="w-4 h-4" />;
       case "offline": return <AlertTriangle className="w-4 h-4" />;
       case "checking": return <Clock className="w-4 h-4 animate-spin" />;
       case "paused": return <Pause className="w-4 h-4" />;
@@ -606,7 +661,7 @@ export default function App() {
           </div>
           <div className="flex items-center gap-3">
             <button 
-              onClick={() => setIsAdding(true)}
+              onClick={openAdd}
               disabled={streams.length >= appUser.monitorLimit && appUser.role !== 'admin'}
               className="flex-1 md:flex-none flex items-center justify-center gap-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 disabled:hover:bg-blue-600 text-white px-6 py-2.5 rounded-xl text-sm font-semibold transition-all shadow-lg shadow-blue-500/20 active:scale-95"
             >
@@ -646,7 +701,7 @@ export default function App() {
                 Start by adding a stream URL to begin real-time monitoring and silence detection.
               </p>
               <button 
-                onClick={() => setIsAdding(true)}
+                onClick={openAdd}
                 className="mt-6 text-blue-600 dark:text-blue-500 text-sm font-bold hover:underline underline-offset-4"
               >
                 Add your first stream now
@@ -662,7 +717,7 @@ export default function App() {
         {editingStream && <StreamDialog key={`edit-monitor-${editingStream.id}`} stream={editingStream} onClose={() => setEditingStream(null)} onSave={handleUpdateStream} contacts={contacts} />}
         {streamToDelete && <DeleteConfirm key="delete-confirm-dialog" id={streamToDelete} onClose={() => setStreamToDelete(null)} onConfirm={handleDeleteStream} />}
         {isUserMgmtOpen && <UserMgmtDialog key="user-mgmt-dialog" onClose={() => setIsUserMgmtOpen(false)} onSave={handleAddUser} />}
-        {isContactsOpen && <ContactsDialog key="contacts-mgmt-dialog" onClose={() => setIsContactsOpen(false)} contacts={contacts} onAdd={handleAddContact} onDelete={handleDeleteContact} />}
+        {isContactsOpen && <ContactsDialog key="contacts-mgmt-dialog" onClose={() => setIsContactsOpen(false)} contacts={contacts} onAdd={handleAddContact} onUpdate={handleUpdateContact} onDelete={handleDeleteContact} />}
         {isLogsOpen && <LogsDialog key="system-logs-dialog" onClose={() => setIsLogsOpen(false)} logs={activeLogs} />}
         {isSettingsOpen && (
           <SettingsModal 
@@ -713,6 +768,7 @@ function StreamCard({
     switch (status) {
       case "online": return "text-emerald-500 bg-emerald-500/10 border-emerald-500/20 shadow-emerald-500/5";
       case "silent": return "text-amber-500 bg-amber-500/10 border-amber-500/20 shadow-amber-500/5";
+      case "black": return "text-purple-500 bg-purple-500/10 border-purple-500/20 shadow-purple-500/5";
       case "offline": return "text-rose-500 bg-rose-500/10 border-rose-500/20 shadow-rose-500/5";
       case "checking": return "text-blue-500 bg-blue-500/10 border-blue-500/20";
       case "paused": return "text-slate-400 bg-slate-400/10 border-slate-400/20";
@@ -724,6 +780,7 @@ function StreamCard({
     switch (status) {
       case "online": return <CheckCircle2 className="w-4 h-4" />;
       case "silent": return <VolumeX className="w-4 h-4" />;
+      case "black": return <MonitorOff className="w-4 h-4" />;
       case "offline": return <AlertTriangle className="w-4 h-4" />;
       case "checking": return <Clock className="w-4 h-4 animate-spin" />;
       case "paused": return <Pause className="w-4 h-4" />;
@@ -731,13 +788,38 @@ function StreamCard({
     }
   };
 
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleClickOutside);
+    return () => document.removeEventListener("mousedown", handleClickOutside);
+  }, [menuOpen]);
+
+  const channelHistory = useMemo(() => {
+    return (stream.volumeHistory || []).slice(-100).map((p) => ({
+      ...p,
+      leftVolume: p.leftVolume ?? p.volume,
+      rightVolume: p.rightVolume ?? p.volume,
+    }));
+  }, [stream.volumeHistory]);
+
   return (
     <motion.div 
       layout
       initial={{ opacity: 0, scale: 0.98 }}
       animate={{ opacity: 1, scale: 1 }}
       exit={{ opacity: 0, scale: 0.98 }}
-      className="bg-white dark:bg-[#111] border border-slate-200 dark:border-white/5 rounded-3xl overflow-hidden transition-all shadow-sm hover:shadow-xl hover:shadow-blue-500/5 group"
+      className={cn(
+        "bg-white dark:bg-[#111] border border-slate-200 dark:border-white/5 rounded-3xl transition-all shadow-sm hover:shadow-xl hover:shadow-blue-500/5 group relative",
+        menuOpen ? "z-30" : "z-10"
+      )}
     >
       <div className="p-5 flex flex-col md:flex-row items-start md:items-center gap-6">
         <div className="flex-1 min-w-0">
@@ -748,7 +830,7 @@ function StreamCard({
               getStatusColor(stream.status)
             )}>
               {getStatusIcon(stream.status)}
-              {stream.status}
+              {stream.status === "black" ? "BLACK SCREEN" : stream.status}
             </span>
             {stream.paused && (
               <span className="bg-slate-500/10 text-slate-500 border border-slate-500/20 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5">
@@ -758,33 +840,58 @@ function StreamCard({
             )}
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400 truncate mb-1 flex items-center gap-2">
-            <Radio className="w-3 h-3 shrink-0" />
+            {stream.hasVideo ? <Tv className="w-3 h-3 shrink-0 text-indigo-500" /> : <Radio className="w-3 h-3 shrink-0" />}
             {stream.url}
           </p>
-          <div className="flex items-center gap-4 mt-2">
+          <div className="flex flex-wrap items-center gap-4 mt-2">
             <div className="flex items-center gap-1.5 text-[10px] text-slate-400 dark:text-slate-500 uppercase font-bold tracking-widest">
               <Clock className="w-3 h-3" />
               {stream.lastChecked ? format(new Date(stream.lastChecked), "HH:mm:ss") : "N/A"}
             </div>
-            {stream.lastVolume !== undefined && (
+            {(stream.lastLeftVolume !== undefined && stream.lastRightVolume !== undefined) ? (
+              <div className="flex items-center gap-2 text-[10px] text-slate-400 dark:text-slate-500 uppercase font-bold tracking-widest">
+                <Volume2 className="w-3 h-3" />
+                <span className="text-blue-500">L {stream.lastLeftVolume.toFixed(1)}</span>
+                <span className="opacity-40">/</span>
+                <span className="text-emerald-500">R {stream.lastRightVolume.toFixed(1)} dB</span>
+              </div>
+            ) : stream.lastVolume !== undefined && (
               <div className="flex items-center gap-1.5 text-[10px] text-slate-400 dark:text-slate-500 uppercase font-bold tracking-widest">
                 <Volume2 className="w-3 h-3" />
                 {stream.lastVolume.toFixed(1)} dB
+              </div>
+            )}
+            {stream.hasVideo && stream.lastBlackPercent !== undefined && stream.lastBlackPercent !== null && (
+              <div className={cn(
+                "flex items-center gap-1.5 text-[10px] uppercase font-bold tracking-widest",
+                stream.lastBlackPercent >= (stream.blackThreshold ?? 90) ? "text-purple-500" : "text-slate-400 dark:text-slate-500"
+              )}>
+                <MonitorOff className="w-3 h-3" />
+                Black: {stream.lastBlackPercent.toFixed(0)}%
               </div>
             )}
           </div>
         </div>
 
         {/* Mini Sparkline Graph */}
-        <div className="hidden lg:block w-32 h-10 shrink-0 opacity-50 group-hover:opacity-100 transition-opacity">
+        <div className="hidden lg:block w-32 h-10 shrink-0 opacity-60 group-hover:opacity-100 transition-opacity">
           <ResponsiveContainer width="100%" height="100%">
-            <AreaChart data={stream.volumeHistory?.slice(-20) || []}>
+            <AreaChart data={channelHistory.slice(-20)}>
               <Area 
                 type="monotone" 
-                dataKey="volume" 
+                dataKey="leftVolume" 
                 stroke="#3b82f6" 
                 fill="#3b82f6" 
-                fillOpacity={0.1} 
+                fillOpacity={0.08} 
+                strokeWidth={1.5}
+                isAnimationActive={false}
+              />
+              <Area 
+                type="monotone" 
+                dataKey="rightVolume" 
+                stroke="#10b981" 
+                fill="#10b981" 
+                fillOpacity={0.08} 
                 strokeWidth={1.5}
                 isAnimationActive={false}
               />
@@ -827,35 +934,54 @@ function StreamCard({
             {isExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
           </button>
 
-          <div className="relative group/menu">
+          <div className="relative" ref={menuRef}>
             <button 
-              className="p-2.5 rounded-2xl bg-slate-50 dark:bg-white/5 border border-slate-200 dark:border-white/5 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-all flex items-center justify-center"
+              type="button"
+              onClick={() => setMenuOpen(prev => !prev)}
+              className={cn(
+                "p-2.5 rounded-2xl border transition-all flex items-center justify-center",
+                menuOpen
+                  ? "bg-blue-600 border-blue-600 text-white"
+                  : "bg-slate-50 dark:bg-white/5 border-slate-200 dark:border-white/5 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
+              )}
+              title="Monitor Options"
             >
               <MoreVertical className="w-4 h-4" />
             </button>
-            <div className="absolute right-0 top-full pt-2 opacity-0 pointer-events-none group-hover/menu:opacity-100 group-hover/menu:pointer-events-auto transition-all transform scale-95 group-hover/menu:scale-100 z-50">
-              <div className="w-48 bg-white dark:bg-[#161616] border border-slate-200 dark:border-white/10 rounded-2xl shadow-2xl overflow-hidden">
-                <button 
-                  onClick={onEdit}
-                  className="w-full px-4 py-3 text-left text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-400 hover:bg-blue-600 hover:text-white flex items-center gap-3 transition-colors"
+            <AnimatePresence>
+              {menuOpen && (
+                <motion.div
+                  initial={{ opacity: 0, scale: 0.95, y: -4 }}
+                  animate={{ opacity: 1, scale: 1, y: 0 }}
+                  exit={{ opacity: 0, scale: 0.95, y: -4 }}
+                  transition={{ duration: 0.12 }}
+                  className="absolute right-0 top-full mt-2 w-48 bg-white dark:bg-[#161616] border border-slate-200 dark:border-white/10 rounded-2xl shadow-2xl overflow-hidden z-50"
                 >
-                  <Edit2 className="w-3.5 h-3.5" /> Edit Monitor
-                </button>
-                <button 
-                  onClick={onPause}
-                  className="w-full px-4 py-3 text-left text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-white/5 flex items-center gap-3 transition-colors"
-                >
-                  {stream.paused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
-                  {stream.paused ? "Resume Monitor" : "Pause Monitor"}
-                </button>
-                <button 
-                  onClick={onDelete}
-                  className="w-full px-4 py-3 text-left text-xs font-bold uppercase tracking-wider text-rose-600 hover:bg-rose-500/10 flex items-center gap-3 transition-colors"
-                >
-                  <Trash2 className="w-3.5 h-3.5" /> Remove
-                </button>
-              </div>
-            </div>
+                  <button 
+                    type="button"
+                    onClick={() => { setMenuOpen(false); onEdit(); }}
+                    className="w-full px-4 py-3 text-left text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 hover:bg-blue-600 hover:text-white flex items-center gap-3 transition-colors"
+                  >
+                    <Edit2 className="w-3.5 h-3.5" /> Edit Monitor
+                  </button>
+                  <button 
+                    type="button"
+                    onClick={() => { setMenuOpen(false); onPause(); }}
+                    className="w-full px-4 py-3 text-left text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-white/5 flex items-center gap-3 transition-colors"
+                  >
+                    {stream.paused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+                    {stream.paused ? "Resume Monitor" : "Pause Monitor"}
+                  </button>
+                  <button 
+                    type="button"
+                    onClick={() => { setMenuOpen(false); onDelete(); }}
+                    className="w-full px-4 py-3 text-left text-xs font-bold uppercase tracking-wider text-rose-600 hover:bg-rose-500/10 flex items-center gap-3 transition-colors"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" /> Remove
+                  </button>
+                </motion.div>
+              )}
+            </AnimatePresence>
           </div>
         </div>
       </div>
@@ -866,83 +992,160 @@ function StreamCard({
             initial={{ height: 0 }}
             animate={{ height: "auto" }}
             exit={{ height: 0 }}
-            className="overflow-hidden border-t border-slate-100 dark:border-white/5 bg-slate-50/50 dark:bg-white/[0.02]"
+            className="overflow-hidden rounded-b-3xl border-t border-slate-100 dark:border-white/5 bg-slate-50/50 dark:bg-white/[0.02]"
           >
             <div className="p-6">
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
                 <div className="space-y-6">
                   <div>
-                    <h4 className="text-[10px] font-bold uppercase tracking-[0.2em] text-blue-600 dark:text-blue-500 mb-4 flex items-center gap-2">
-                      <BarChart3 className="w-3 h-3" />
-                      Volume History (Last 100)
-                    </h4>
-                    <div className="h-56 w-full bg-white dark:bg-black/20 border border-slate-100 dark:border-white/5 rounded-3xl p-6 shadow-inner relative overflow-hidden group/graph">
-                      <div className="absolute top-4 right-6 flex items-center gap-4 z-10">
-                        <div className="flex items-center gap-1.5">
-                          <div className="w-2 h-2 rounded-full bg-blue-500 animate-pulse" />
-                          <span className="text-[9px] font-bold uppercase tracking-widest text-slate-400">Live Volume</span>
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          <div className="w-2 h-2 rounded-full bg-slate-300 dark:bg-white/10" />
-                          <span className="text-[9px] font-bold uppercase tracking-widest text-slate-400 font-mono">
-                            Thres: {stream.volumeThreshold || -50}dB
+                    <div className="flex items-center justify-between mb-4">
+                      <h4 className="text-[10px] font-bold uppercase tracking-[0.2em] text-blue-600 dark:text-blue-500 flex items-center gap-2">
+                        <BarChart3 className="w-3 h-3" />
+                        Volume History (Last 100)
+                      </h4>
+                      <span className="text-[9px] font-bold uppercase tracking-widest text-slate-400 font-mono">
+                        Thres: {stream.volumeThreshold || -50}dB
+                      </span>
+                    </div>
+
+                    <div className="space-y-3">
+                      {/* Left Channel Chart */}
+                      <div className="h-36 w-full bg-white dark:bg-black/20 border border-slate-100 dark:border-white/5 rounded-2xl p-4 shadow-inner relative overflow-hidden">
+                        <div className="flex items-center justify-between mb-1 px-1">
+                          <div className="flex items-center gap-2">
+                            <div className="w-2 h-2 rounded-full bg-blue-500" />
+                            <span className="text-[9px] font-bold uppercase tracking-widest text-slate-500 dark:text-slate-400">
+                              Left Channel (L)
+                            </span>
+                          </div>
+                          <span className="text-[10px] font-bold font-mono text-blue-600 dark:text-blue-400">
+                            {(stream.lastLeftVolume ?? stream.lastVolume) !== undefined
+                              ? `${(stream.lastLeftVolume ?? stream.lastVolume)!.toFixed(1)} dB`
+                              : "N/A"}
                           </span>
+                        </div>
+                        <div className="h-24 w-full">
+                          <ResponsiveContainer width="100%" height="100%">
+                            <AreaChart data={channelHistory} margin={{ top: 6, right: 6, left: -4, bottom: 0 }}>
+                              <defs>
+                                <linearGradient id={`colorLeft-${stream.id}`} x1="0" y1="0" x2="0" y2="1">
+                                  <stop offset="5%" stopColor="#3b82f6" stopOpacity={0.25} />
+                                  <stop offset="95%" stopColor="#3b82f6" stopOpacity={0} />
+                                </linearGradient>
+                              </defs>
+                              <CartesianGrid strokeDasharray="3 3" vertical={false} stroke={theme === 'dark' ? 'rgba(255,255,255,0.05)' : '#f1f5f9'} />
+                              <XAxis dataKey="timestamp" hide />
+                              <YAxis
+                                domain={[-100, 0]}
+                                tick={{ fontSize: 9, fill: '#94a3b8', fontWeight: 600 }}
+                                width={42}
+                                axisLine={false}
+                                tickLine={false}
+                                tickFormatter={(v) => `${v}dB`}
+                              />
+                              <ReferenceLine y={stream.volumeThreshold || -50} stroke="#f43f5e" strokeDasharray="3 3" strokeOpacity={0.45} />
+                              <ChartTooltip
+                                content={({ active, payload }) => {
+                                  if (active && payload && payload.length) {
+                                    const pt = payload[0].payload;
+                                    return (
+                                      <div className="bg-white dark:bg-[#161616] border border-slate-200 dark:border-white/10 rounded-xl p-2.5 shadow-2xl backdrop-blur-md">
+                                        <p className="text-[9px] font-bold uppercase tracking-widest text-slate-500 mb-1">
+                                          {format(new Date(pt.timestamp), "HH:mm:ss")}
+                                        </p>
+                                        <p className="text-xs font-bold text-blue-600 dark:text-blue-400">
+                                          Left: {Number(pt.leftVolume).toFixed(1)} <span className="text-[10px] opacity-60">dB</span>
+                                        </p>
+                                      </div>
+                                    );
+                                  }
+                                  return null;
+                                }}
+                              />
+                              <Area
+                                type="monotone"
+                                dataKey="leftVolume"
+                                stroke="#3b82f6"
+                                strokeWidth={2}
+                                fillOpacity={1}
+                                fill={`url(#colorLeft-${stream.id})`}
+                                isAnimationActive={false}
+                              />
+                            </AreaChart>
+                          </ResponsiveContainer>
                         </div>
                       </div>
 
-                      <ResponsiveContainer width="100%" height="100%">
-                        <AreaChart data={stream.volumeHistory || []} margin={{ top: 10, right: 0, left: -20, bottom: 0 }}>
-                          <defs>
-                            <linearGradient id="colorVol" x1="0" y1="0" x2="0" y2="1">
-                              <stop offset="5%" stopColor="#3b82f6" stopOpacity={0.2}/>
-                              <stop offset="95%" stopColor="#3b82f6" stopOpacity={0}/>
-                            </linearGradient>
-                          </defs>
-                          <CartesianGrid strokeDasharray="3 3" vertical={false} stroke={theme === 'dark' ? 'rgba(255,255,255,0.05)' : '#f1f5f9'} />
-                          <XAxis 
-                            dataKey="timestamp" 
-                            hide 
-                          />
-                          <YAxis 
-                            domain={[-100, 0]} 
-                            tick={{ fontSize: 9, fill: '#94a3b8', fontWeight: 600 }} 
-                            width={40}
-                            axisLine={false}
-                            tickLine={false}
-                            tickFormatter={(v) => `${v}dB`}
-                          />
-                          <ChartTooltip 
-                            content={({ active, payload }) => {
-                              if (active && payload && payload.length) {
-                                return (
-                                  <div className="bg-white dark:bg-[#161616] border border-slate-200 dark:border-white/10 rounded-xl p-3 shadow-2xl backdrop-blur-md">
-                                    <p className="text-[9px] font-bold uppercase tracking-widest text-slate-500 mb-1">
-                                      {format(new Date(payload[0].payload.timestamp), "HH:mm:ss")}
-                                    </p>
-                                    <p className="text-sm font-bold text-blue-600 dark:text-blue-400">
-                                      {payload[0].value?.toString()} <span className="text-[10px] opacity-60">dB</span>
-                                    </p>
-                                  </div>
-                                );
-                              }
-                              return null;
-                            }}
-                          />
-                          <Area 
-                            type="monotone" 
-                            dataKey="volume" 
-                            stroke="#3b82f6" 
-                            strokeWidth={2}
-                            fillOpacity={1} 
-                            fill="url(#colorVol)" 
-                            isAnimationActive={false}
-                          />
-                        </AreaChart>
-                      </ResponsiveContainer>
+                      {/* Right Channel Chart */}
+                      <div className="h-36 w-full bg-white dark:bg-black/20 border border-slate-100 dark:border-white/5 rounded-2xl p-4 shadow-inner relative overflow-hidden">
+                        <div className="flex items-center justify-between mb-1 px-1">
+                          <div className="flex items-center gap-2">
+                            <div className="w-2 h-2 rounded-full bg-emerald-500" />
+                            <span className="text-[9px] font-bold uppercase tracking-widest text-slate-500 dark:text-slate-400">
+                              Right Channel (R)
+                            </span>
+                          </div>
+                          <span className="text-[10px] font-bold font-mono text-emerald-600 dark:text-emerald-400">
+                            {(stream.lastRightVolume ?? stream.lastVolume) !== undefined
+                              ? `${(stream.lastRightVolume ?? stream.lastVolume)!.toFixed(1)} dB`
+                              : "N/A"}
+                          </span>
+                        </div>
+                        <div className="h-24 w-full">
+                          <ResponsiveContainer width="100%" height="100%">
+                            <AreaChart data={channelHistory} margin={{ top: 6, right: 6, left: -4, bottom: 0 }}>
+                              <defs>
+                                <linearGradient id={`colorRight-${stream.id}`} x1="0" y1="0" x2="0" y2="1">
+                                  <stop offset="5%" stopColor="#10b981" stopOpacity={0.25} />
+                                  <stop offset="95%" stopColor="#10b981" stopOpacity={0} />
+                                </linearGradient>
+                              </defs>
+                              <CartesianGrid strokeDasharray="3 3" vertical={false} stroke={theme === 'dark' ? 'rgba(255,255,255,0.05)' : '#f1f5f9'} />
+                              <XAxis dataKey="timestamp" hide />
+                              <YAxis
+                                domain={[-100, 0]}
+                                tick={{ fontSize: 9, fill: '#94a3b8', fontWeight: 600 }}
+                                width={42}
+                                axisLine={false}
+                                tickLine={false}
+                                tickFormatter={(v) => `${v}dB`}
+                              />
+                              <ReferenceLine y={stream.volumeThreshold || -50} stroke="#f43f5e" strokeDasharray="3 3" strokeOpacity={0.45} />
+                              <ChartTooltip
+                                content={({ active, payload }) => {
+                                  if (active && payload && payload.length) {
+                                    const pt = payload[0].payload;
+                                    return (
+                                      <div className="bg-white dark:bg-[#161616] border border-slate-200 dark:border-white/10 rounded-xl p-2.5 shadow-2xl backdrop-blur-md">
+                                        <p className="text-[9px] font-bold uppercase tracking-widest text-slate-500 mb-1">
+                                          {format(new Date(pt.timestamp), "HH:mm:ss")}
+                                        </p>
+                                        <p className="text-xs font-bold text-emerald-600 dark:text-emerald-400">
+                                          Right: {Number(pt.rightVolume).toFixed(1)} <span className="text-[10px] opacity-60">dB</span>
+                                        </p>
+                                      </div>
+                                    );
+                                  }
+                                  return null;
+                                }}
+                              />
+                              <Area
+                                type="monotone"
+                                dataKey="rightVolume"
+                                stroke="#10b981"
+                                strokeWidth={2}
+                                fillOpacity={1}
+                                fill={`url(#colorRight-${stream.id})`}
+                                isAnimationActive={false}
+                              />
+                            </AreaChart>
+                          </ResponsiveContainer>
+                        </div>
+                      </div>
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-4">
+                  <div className={cn("grid gap-4", stream.hasVideo ? "grid-cols-3" : "grid-cols-2")}>
                     <div className="p-4 rounded-2xl bg-white dark:bg-black/20 border border-slate-100 dark:border-white/5">
                       <span className="text-[9px] font-bold uppercase tracking-widest text-slate-500 block mb-1">Interval</span>
                       <p className="text-sm font-semibold text-slate-900 dark:text-white">{stream.interval}s</p>
@@ -951,6 +1154,14 @@ function StreamCard({
                       <span className="text-[9px] font-bold uppercase tracking-widest text-slate-500 block mb-1">Silence Thres.</span>
                       <p className="text-sm font-semibold text-slate-900 dark:text-white">{stream.volumeThreshold || -50} dB</p>
                     </div>
+                    {stream.hasVideo && (
+                      <div className="p-4 rounded-2xl bg-white dark:bg-black/20 border border-slate-100 dark:border-white/5">
+                        <span className="text-[9px] font-bold uppercase tracking-widest text-slate-500 block mb-1">Black Thres.</span>
+                        <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                          {stream.blackScreenDetection === false ? "Off" : `${stream.blackThreshold ?? 90}%`}
+                        </p>
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -965,6 +1176,20 @@ function StreamCard({
                       <PropertyItem label="Format" value={stream.metadata?.format} icon={<Layers className="w-3 h-3" />} />
                       <PropertyItem label="Bitrate" value={stream.metadata?.bitrate} icon={<Zap className="w-3 h-3" />} />
                       <PropertyItem label="Channels" value={stream.metadata?.channels?.toString()} icon={<Activity className="w-3 h-3" />} />
+                      {stream.hasVideo && (
+                        <>
+                          <PropertyItem
+                            label="Video"
+                            value={[stream.metadata?.resolution, stream.metadata?.videoCodec].filter(Boolean).join(" • ") || "Detected"}
+                            icon={<Tv className="w-3 h-3" />}
+                          />
+                          <PropertyItem
+                            label="Black Level"
+                            value={stream.lastBlackPercent !== undefined && stream.lastBlackPercent !== null ? `${stream.lastBlackPercent.toFixed(1)}%` : "Measuring..."}
+                            icon={<MonitorOff className="w-3 h-3" />}
+                          />
+                        </>
+                      )}
                     </div>
                   </div>
 
@@ -1024,11 +1249,22 @@ function StreamDialog({ stream, onClose, onSave, contacts }: { key?: React.Key; 
     interval: stream?.interval?.toString() || "60",
     sampleDuration: stream?.sampleDuration?.toString() || "5",
     volumeThreshold: stream?.volumeThreshold?.toString() || "-50",
+    blackScreenDetection: stream?.blackScreenDetection ?? true,
+    blackThreshold: (stream?.blackThreshold ?? 90).toString(),
     failureThreshold: (stream?.failureThreshold || 1).toString(),
-    alertSettings: stream?.alertSettings || {
-      pushover: { contactIds: [], enabled: false },
-      email: { contactIds: [], enabled: false },
-      whatsapp: { contactIds: [], enabled: false }
+    alertSettings: {
+      pushover: {
+        contactIds: stream?.alertSettings?.pushover?.contactIds || [],
+        enabled: stream?.alertSettings?.pushover?.enabled || false
+      },
+      email: {
+        contactIds: stream?.alertSettings?.email?.contactIds || [],
+        enabled: stream?.alertSettings?.email?.enabled || false
+      },
+      whatsapp: {
+        contactIds: stream?.alertSettings?.whatsapp?.contactIds || [],
+        enabled: stream?.alertSettings?.whatsapp?.enabled || false
+      }
     }
   });
 
@@ -1039,12 +1275,14 @@ function StreamDialog({ stream, onClose, onSave, contacts }: { key?: React.Key; 
       interval: parseInt(formData.interval),
       sampleDuration: parseInt(formData.sampleDuration),
       volumeThreshold: parseInt(formData.volumeThreshold),
+      blackScreenDetection: formData.blackScreenDetection,
+      blackThreshold: Math.min(100, Math.max(10, parseInt(formData.blackThreshold) || 90)),
       failureThreshold: parseInt(formData.failureThreshold)
     });
   };
 
   return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center p-6 overflow-y-auto">
+    <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 sm:p-6">
       <motion.div 
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
@@ -1056,7 +1294,7 @@ function StreamDialog({ stream, onClose, onSave, contacts }: { key?: React.Key; 
         initial={{ opacity: 0, scale: 0.95, y: 20 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
         exit={{ opacity: 0, scale: 0.95, y: 20 }}
-        className="relative w-full max-w-xl bg-white dark:bg-[#161616] border border-slate-200 dark:border-white/10 rounded-3xl p-8 shadow-2xl my-auto"
+        className="relative w-full max-w-xl max-h-[90vh] overflow-y-auto custom-scrollbar bg-white dark:bg-[#161616] border border-slate-200 dark:border-white/10 rounded-3xl p-6 sm:p-8 shadow-2xl"
       >
         <div className="flex items-center justify-between mb-6">
           <h2 className="text-xl font-bold text-slate-900 dark:text-white">
@@ -1154,6 +1392,49 @@ function StreamDialog({ stream, onClose, onSave, contacts }: { key?: React.Key; 
                 <AlertTriangle className="absolute right-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
               </div>
             </div>
+          </div>
+
+          <div className="p-4 rounded-2xl bg-slate-50 dark:bg-black/30 border border-slate-200 dark:border-white/10 space-y-4">
+            <div className="flex items-center justify-between gap-4">
+              <div className="flex items-center gap-3">
+                <div className="p-2 rounded-xl bg-purple-500/10 text-purple-500">
+                  <Tv className="w-4 h-4" />
+                </div>
+                <div>
+                  <p className="text-xs font-bold text-slate-900 dark:text-white">TV / Video Black Screen Alert</p>
+                  <p className="text-[10px] text-slate-500">Auto-activates on video/m3u8 streams</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFormData({ ...formData, blackScreenDetection: !formData.blackScreenDetection })}
+                className={cn(
+                  "px-3 py-1.5 rounded-xl text-[10px] font-bold uppercase tracking-wider border transition-all",
+                  formData.blackScreenDetection
+                    ? "bg-purple-600 border-purple-600 text-white"
+                    : "bg-slate-200 dark:bg-white/5 border-slate-300 dark:border-white/10 text-slate-500"
+                )}
+              >
+                {formData.blackScreenDetection ? "Enabled" : "Disabled"}
+              </button>
+            </div>
+            {formData.blackScreenDetection && (
+              <div className="space-y-2">
+                <label className="text-[10px] uppercase tracking-widest text-slate-500 font-bold ml-1">Black Screen Threshold (%)</label>
+                <div className="relative">
+                  <input
+                    required
+                    type="number"
+                    min="10"
+                    max="100"
+                    className="w-full bg-white dark:bg-black/50 border border-slate-200 dark:border-white/10 rounded-xl pl-4 pr-10 py-2.5 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-purple-500 transition-all font-mono"
+                    value={formData.blackThreshold}
+                    onChange={e => setFormData({ ...formData, blackThreshold: e.target.value })}
+                  />
+                  <MonitorOff className="absolute right-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="space-y-4">
@@ -1496,34 +1777,54 @@ function UserMgmtDialog({ onClose, onSave }: { key?: React.Key; onClose: () => v
   );
 }
 
-function ContactsDialog({ contacts, onClose, onAdd, onDelete }: { 
+function ContactsDialog({ contacts, onClose, onAdd, onUpdate, onDelete }: { 
   key?: React.Key;
   contacts: NotificationContact[]; 
   onClose: () => void; 
-  onAdd: (c: Omit<NotificationContact, 'id' | 'userId'>) => void; 
+  onAdd: (c: Omit<NotificationContact, 'id' | 'userId'>) => void;
+  onUpdate: (id: string, c: Omit<NotificationContact, 'id' | 'userId'>) => void;
   onDelete: (id: string) => void 
 }) {
-  const [newName, setNewName] = useState("");
-  const [newEmail, setNewEmail] = useState("");
-  const [newPo, setNewPo] = useState("");
-  const [newWa, setNewWa] = useState("");
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
+  const [pushoverKey, setPushoverKey] = useState("");
+  const [whatsappNumber, setWhatsappNumber] = useState("");
 
-  const handleAdd = (e: React.FormEvent) => {
+  const resetForm = () => {
+    setEditingId(null);
+    setName("");
+    setEmail("");
+    setPushoverKey("");
+    setWhatsappNumber("");
+  };
+
+  const startEdit = (c: NotificationContact) => {
+    setEditingId(c.id);
+    setName(c.name || "");
+    setEmail(c.email || "");
+    setPushoverKey(c.pushoverKey || "");
+    setWhatsappNumber(c.whatsappNumber || "");
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    onAdd({
-      name: newName,
-      email: newEmail,
-      pushoverKey: newPo,
-      whatsappNumber: newWa
-    });
-    setNewName("");
-    setNewEmail("");
-    setNewPo("");
-    setNewWa("");
+    const payload = {
+      name: name.trim(),
+      email: email.trim(),
+      pushoverKey: pushoverKey.trim(),
+      whatsappNumber: whatsappNumber.trim()
+    };
+    if (editingId) {
+      onUpdate(editingId, payload);
+    } else {
+      onAdd(payload);
+    }
+    resetForm();
   };
 
   return (
-    <div className="fixed inset-0 z-[120] flex items-center justify-center p-6">
+    <div className="fixed inset-0 z-[120] flex items-center justify-center p-4 sm:p-6">
       <motion.div 
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
@@ -1535,9 +1836,17 @@ function ContactsDialog({ contacts, onClose, onAdd, onDelete }: {
         initial={{ opacity: 0, scale: 0.95 }}
         animate={{ opacity: 1, scale: 1 }}
         exit={{ opacity: 0, scale: 0.95 }}
-        className="relative w-full max-w-2xl bg-white dark:bg-[#161616] border border-slate-200 dark:border-white/10 rounded-3xl p-8 shadow-2xl flex flex-col md:flex-row gap-8"
+        className="relative w-full max-w-3xl max-h-[90vh] overflow-y-auto custom-scrollbar bg-white dark:bg-[#161616] border border-slate-200 dark:border-white/10 rounded-3xl p-6 sm:p-8 shadow-2xl flex flex-col md:flex-row gap-8"
       >
-        <div className="flex-1">
+        <button
+          type="button"
+          onClick={onClose}
+          className="absolute top-6 right-6 p-2 hover:bg-slate-100 dark:hover:bg-white/5 rounded-full transition-colors text-slate-400"
+        >
+          <X className="w-5 h-5" />
+        </button>
+
+        <div className="flex-1 min-w-0">
           <div className="flex items-center gap-3 mb-6">
             <div className="p-3 bg-indigo-500/10 rounded-2xl">
               <Users className="w-6 h-6 text-indigo-500" />
@@ -1547,21 +1856,59 @@ function ContactsDialog({ contacts, onClose, onAdd, onDelete }: {
 
           <div className="space-y-3 max-h-96 overflow-y-auto pr-2 custom-scrollbar">
             {contacts.map((c) => (
-              <div key={c.id} className="p-4 bg-slate-50 dark:bg-black/20 border border-slate-200 dark:border-white/5 rounded-2xl flex items-center justify-between group">
-                <div>
+              <div
+                key={c.id}
+                className={cn(
+                  "p-4 border rounded-2xl flex items-start justify-between gap-3 transition-all",
+                  editingId === c.id
+                    ? "bg-indigo-500/5 border-indigo-500/40"
+                    : "bg-slate-50 dark:bg-black/20 border-slate-200 dark:border-white/5"
+                )}
+              >
+                <div className="min-w-0 flex-1 space-y-1.5">
                   <h4 className="text-sm font-bold text-slate-900 dark:text-white truncate">{c.name}</h4>
-                  <div className="flex flex-wrap gap-2 mt-1">
-                    {c.email && <span className="text-[9px] uppercase tracking-tighter text-slate-400 bg-white dark:bg-white/5 px-1.5 py-0.5 rounded-md border border-slate-100 dark:border-white/5">Mail</span>}
-                    {c.pushoverKey && <span className="text-[9px] uppercase tracking-tighter text-slate-400 bg-white dark:bg-white/5 px-1.5 py-0.5 rounded-md border border-slate-100 dark:border-white/5">Pushover</span>}
-                    {c.whatsappNumber && <span className="text-[9px] uppercase tracking-tighter text-slate-400 bg-white dark:bg-white/5 px-1.5 py-0.5 rounded-md border border-slate-100 dark:border-white/5">WA</span>}
+                  <div className="space-y-1 text-[11px] text-slate-500 dark:text-slate-400 font-mono">
+                    {c.email && (
+                      <div className="flex items-center gap-1.5 truncate">
+                        <Mail className="w-3 h-3 text-indigo-500 shrink-0" />
+                        <span className="truncate">{c.email}</span>
+                      </div>
+                    )}
+                    {c.pushoverKey && (
+                      <div className="flex items-center gap-1.5 truncate">
+                        <Bell className="w-3 h-3 text-blue-500 shrink-0" />
+                        <span className="truncate">{c.pushoverKey}</span>
+                      </div>
+                    )}
+                    {c.whatsappNumber && (
+                      <div className="flex items-center gap-1.5 truncate">
+                        <Phone className="w-3 h-3 text-emerald-500 shrink-0" />
+                        <span className="truncate">{c.whatsappNumber}</span>
+                      </div>
+                    )}
                   </div>
                 </div>
-                <button 
-                  onClick={() => onDelete(c.id)}
-                  className="p-2 text-rose-500 hover:bg-rose-500/10 rounded-xl transition-all"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => startEdit(c)}
+                    className="p-2 text-indigo-500 hover:bg-indigo-500/10 rounded-xl transition-all"
+                    title="Edit Contact"
+                  >
+                    <Edit2 className="w-4 h-4" />
+                  </button>
+                  <button 
+                    type="button"
+                    onClick={() => {
+                      if (editingId === c.id) resetForm();
+                      onDelete(c.id);
+                    }}
+                    className="p-2 text-rose-500 hover:bg-rose-500/10 rounded-xl transition-all"
+                    title="Delete Contact"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
             ))}
             {contacts.length === 0 && (
@@ -1570,45 +1917,71 @@ function ContactsDialog({ contacts, onClose, onAdd, onDelete }: {
           </div>
         </div>
 
-        <div className="w-full md:w-72 border-t md:border-t-0 md:border-l border-slate-100 dark:border-white/5 pt-8 md:pt-0 md:pl-8">
-          <h3 className="text-xs font-bold uppercase tracking-widest text-slate-500 mb-6 underline decoration-blue-500 underline-offset-4">Add New Contact</h3>
-          <form onSubmit={handleAdd} className="space-y-4">
-            <input 
-              required
-              placeholder="Contact Name"
-              className="w-full bg-slate-50 dark:bg-black/50 border border-slate-200 dark:border-white/10 rounded-xl px-4 py-3 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 transition-all"
-              value={newName}
-              onChange={e => setNewName(e.target.value)}
-            />
-            <input 
-              type="email"
-              placeholder="Email (Optional)"
-              className="w-full bg-slate-50 dark:bg-black/50 border border-slate-200 dark:border-white/10 rounded-xl px-4 py-3 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 transition-all font-mono"
-              value={newEmail}
-              onChange={e => setNewEmail(e.target.value)}
-            />
-            <input 
-              placeholder="Pushover User Key (Optional)"
-              className="w-full bg-slate-50 dark:bg-black/50 border border-slate-200 dark:border-white/10 rounded-xl px-4 py-3 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 transition-all font-mono"
-              value={newPo}
-              onChange={e => setNewPo(e.target.value)}
-            />
-            <input 
-              placeholder="WhatsApp Number (Optional)"
-              className="w-full bg-slate-50 dark:bg-black/50 border border-slate-200 dark:border-white/10 rounded-xl px-4 py-3 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 transition-all font-mono"
-              value={newWa}
-              onChange={e => setNewWa(e.target.value)}
-            />
-            <button 
-              type="submit"
-              className="w-full bg-indigo-600 hover:bg-indigo-500 text-white p-4 font-bold rounded-2xl transition-all shadow-lg shadow-indigo-900/20 text-xs uppercase tracking-widest"
-            >
-              Add Contact
-            </button>
+        <div className="w-full md:w-80 border-t md:border-t-0 md:border-l border-slate-100 dark:border-white/5 pt-8 md:pt-0 md:pl-8">
+          <h3 className="text-xs font-bold uppercase tracking-widest text-slate-500 mb-6 underline decoration-blue-500 underline-offset-4">
+            {editingId ? "Edit Contact" : "Add New Contact"}
+          </h3>
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <div className="space-y-1">
+              <label className="text-[10px] uppercase tracking-widest text-slate-500 font-bold ml-1">Name</label>
+              <input 
+                required
+                placeholder="Contact Name"
+                className="w-full bg-slate-50 dark:bg-black/50 border border-slate-200 dark:border-white/10 rounded-xl px-4 py-3 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 transition-all"
+                value={name}
+                onChange={e => setName(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[10px] uppercase tracking-widest text-slate-500 font-bold ml-1">Email</label>
+              <input 
+                type="email"
+                placeholder="Email (Optional)"
+                className="w-full bg-slate-50 dark:bg-black/50 border border-slate-200 dark:border-white/10 rounded-xl px-4 py-3 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 transition-all font-mono"
+                value={email}
+                onChange={e => setEmail(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[10px] uppercase tracking-widest text-slate-500 font-bold ml-1">Pushover User Key</label>
+              <input 
+                placeholder="Pushover User Key (Optional)"
+                className="w-full bg-slate-50 dark:bg-black/50 border border-slate-200 dark:border-white/10 rounded-xl px-4 py-3 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 transition-all font-mono"
+                value={pushoverKey}
+                onChange={e => setPushoverKey(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[10px] uppercase tracking-widest text-slate-500 font-bold ml-1">WhatsApp Number</label>
+              <input 
+                placeholder="WhatsApp Number (Optional)"
+                className="w-full bg-slate-50 dark:bg-black/50 border border-slate-200 dark:border-white/10 rounded-xl px-4 py-3 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500 transition-all font-mono"
+                value={whatsappNumber}
+                onChange={e => setWhatsappNumber(e.target.value)}
+              />
+            </div>
+            <div className="flex gap-2 pt-2">
+              {editingId && (
+                <button
+                  type="button"
+                  onClick={resetForm}
+                  className="px-4 py-3.5 rounded-2xl border border-slate-200 dark:border-white/10 text-slate-500 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-white/5 text-xs font-bold uppercase tracking-widest transition-all"
+                >
+                  Cancel
+                </button>
+              )}
+              <button 
+                type="submit"
+                className="flex-1 bg-indigo-600 hover:bg-indigo-500 text-white p-3.5 font-bold rounded-2xl transition-all shadow-lg shadow-indigo-900/20 text-xs uppercase tracking-widest"
+              >
+                {editingId ? "Save Changes" : "Add Contact"}
+              </button>
+            </div>
           </form>
           <button 
+            type="button"
             onClick={onClose}
-            className="w-full mt-4 p-4 text-xs font-bold uppercase tracking-widest text-slate-400 hover:text-slate-600 dark:hover:text-white transition-colors"
+            className="w-full mt-4 p-3 text-xs font-bold uppercase tracking-widest text-slate-400 hover:text-slate-600 dark:hover:text-white transition-colors"
           >
             Close
           </button>
@@ -1619,7 +1992,6 @@ function ContactsDialog({ contacts, onClose, onAdd, onDelete }: {
 }
 
 function SettingsModal({ 
-  key,
   settings, 
   onClose, 
   onSave,
@@ -1717,11 +2089,12 @@ function SettingsModal({
                   <span className={cn(
                     "px-3 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider",
                     wwbStatus.status === 'ready' ? "bg-emerald-500/10 text-emerald-500" : 
+                    wwbStatus.status === 'authenticated' ? "bg-indigo-500/10 text-indigo-500" :
                     wwbStatus.status === 'qr' ? "bg-amber-500/10 text-amber-500" :
                     wwbStatus.status === 'connecting' ? "bg-blue-500/10 text-blue-500" :
                     "bg-slate-500/10 text-slate-500"
                   )}>
-                    {wwbStatus.status}
+                    {wwbStatus.status === 'authenticated' ? 'syncing' : wwbStatus.status}
                   </span>
                 </div>
                 
@@ -1743,6 +2116,24 @@ function SettingsModal({
                   <div className="flex flex-col items-center gap-6 p-6 bg-white rounded-3xl border border-slate-100">
                     <img src={wwbStatus.qr} alt="WhatsApp QR" className="w-48 h-48" />
                     <p className="text-[10px] font-bold text-slate-400 uppercase tracking-[0.2em] animate-pulse">Waiting for scan...</p>
+                  </div>
+                )}
+
+                {wwbStatus.status === 'authenticated' && (
+                  <div className="space-y-4">
+                    <div className="flex flex-col items-center justify-center py-8 gap-3 bg-indigo-500/5 rounded-2xl border border-indigo-500/10">
+                      <Clock className="w-8 h-8 text-indigo-500 animate-spin" />
+                      <p className="text-xs font-bold text-slate-900 dark:text-white">
+                        Authenticated — Syncing WhatsApp Web{typeof wwbStatus.loadingPercent === 'number' ? ` (${wwbStatus.loadingPercent}%)` : '...'}
+                      </p>
+                      <p className="text-[10px] text-slate-500">Preparing message engine, please wait a moment.</p>
+                    </div>
+                    <button 
+                      onClick={handleWwbLogout}
+                      className="w-full py-3 text-xs font-bold uppercase tracking-widest text-rose-500 hover:bg-rose-500/10 rounded-xl transition-all"
+                    >
+                      Cancel / Logout
+                    </button>
                   </div>
                 )}
 

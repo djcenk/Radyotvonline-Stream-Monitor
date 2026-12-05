@@ -32,22 +32,111 @@
           "enabled": true
         }
       },
-      "status": "offline",
+      "status": "online",
       "created_at": "2026-04-19T23:00:47.878Z",
-      "lastChecked": "2026-04-19T23:04:04.553Z",
-      "lastError": "ffmpeg exited with code 1: /app/applet/temp_1776639647878_7eza2.bin: Invalid argument\n",
-      "failureCount": 5,
-      "lastAlertSent": "2026-04-19T23:00:48.557Z",
+      "lastChecked": "2026-12-04T21:50:58.941Z",
+      "failureCount": 0,
+      "lastAlertSent": null,
       "forceCheck": false,
-      "paused": false
+      "paused": false,
+      "metadata": {
+        "codec": "mp3",
+        "bitrate": "128 kbps",
+        "format": "MP2/3 (MPEG audio layer 2/3)",
+        "sampleRate": "44100 Hz",
+        "channels": 2
+      },
+      "lastVolume": -2.8,
+      "volumeHistory": [
+        {
+          "timestamp": "2026-12-04T21:03:33.416Z",
+          "volume": -1.3
+        },
+        {
+          "timestamp": "2026-12-04T21:33:29.827Z",
+          "volume": -1.2
+        },
+        {
+          "timestamp": "2026-12-04T21:34:29.572Z",
+          "volume": -2.3
+        },
+        {
+          "timestamp": "2026-12-04T21:35:29.593Z",
+          "volume": -2.1
+        },
+        {
+          "timestamp": "2026-12-04T21:36:29.644Z",
+          "volume": -1.7
+        },
+        {
+          "timestamp": "2026-12-04T21:37:29.768Z",
+          "volume": -1.8
+        },
+        {
+          "timestamp": "2026-12-04T21:38:29.745Z",
+          "volume": -1.6
+        },
+        {
+          "timestamp": "2026-12-04T21:39:29.757Z",
+          "volume": -2
+        },
+        {
+          "timestamp": "2026-12-04T21:40:29.801Z",
+          "volume": -2.3
+        },
+        {
+          "timestamp": "2026-12-04T21:41:29.902Z",
+          "volume": -2.1
+        },
+        {
+          "timestamp": "2026-12-04T21:42:29.940Z",
+          "volume": -2.3
+        },
+        {
+          "timestamp": "2026-12-04T21:48:03.717Z",
+          "volume": -2.2
+        },
+        {
+          "timestamp": "2026-12-04T21:49:03.622Z",
+          "volume": -1.3
+        },
+        {
+          "timestamp": "2026-12-04T21:50:04.197Z",
+          "volume": -1.8
+        },
+        {
+          "timestamp": "2026-12-04T21:51:04.524Z",
+          "volume": -2.8,
+          "leftVolume": -2.8,
+          "rightVolume": -2.8
+        }
+      ],
+      "lastLeftVolume": -2.8,
+      "lastRightVolume": -2.8
     }
   ],
   "contacts": [],
   "settings": {
-    "ffmpegPath": "/app/applet/node_modules/ffmpeg-static/ffmpeg",
-    "ffprobePath": "/app/applet/node_modules/ffprobe-static/bin/linux/x64/ffprobe"
+    "ffmpegPath": "/usr/bin/ffmpeg",
+    "ffprobePath": "/usr/bin/ffprobe"
   },
   "logs": [
+    {
+      "id": "1796418213418_dx9e5",
+      "type": "recovery",
+      "message": "✅ RESOLVED: Stream \"alem fm\" is RESOLVED!\nTime: 2026-12-04T21:03:33.417Z\nURL: https://officialbestfm.radyotvonline.net/bestfmofficial",
+      "streamId": "1776639647878_7eza2",
+      "streamName": "alem fm",
+      "timestamp": "2026-12-04T21:03:33.418Z"
+    },
+    {
+      "id": "1796418024958_ncwrv",
+      "type": "alert",
+      "message": "🚨 ALERT: Stream \"alem fm\" is OFFLINE!\nTime: 2026-12-04T21:00:24.958Z\nURL: https://officialbestfm.radyotvonline.net/bestfmofficial",
+      "streamId": "1776639647878_7eza2",
+      "streamName": "alem fm",
+      "timestamp": "2026-12-04T21:00:24.958Z"
+    },
     {
       "id": "1776639648558_6jnzu",
       "type": "alert",

@@ -2,6 +2,7 @@ import express from "express";
 import { createServer as createViteServer } from "vite";
 import path from "path";
 import fs from "fs";
+import { execFile } from "child_process";
 import axios from "axios";
 import ffmpeg from "fluent-ffmpeg";
 import cors from "cors";
@@ -47,17 +48,21 @@ let db: DB = {
 
 function validateAndFixSettings() {
   const staticFfprobe = (ffprobePath as any).path || ffprobePath;
+  const sysFfmpeg = "/usr/bin/ffmpeg";
+  const sysFfprobe = "/usr/bin/ffprobe";
+  const preferredFfmpeg = fs.existsSync(sysFfmpeg) ? sysFfmpeg : ffmpegPath;
+  const preferredFfprobe = fs.existsSync(sysFfprobe) ? sysFfprobe : staticFfprobe;
   const isPathValid = (p: string) => p && p.includes("/") && fs.existsSync(p);
 
   let changed = false;
-  if (!isPathValid(db.settings.ffmpegPath)) {
-    console.log(`[System] FFmpeg path invalid (${db.settings.ffmpegPath}), resetting to static binary`);
-    db.settings.ffmpegPath = ffmpegPath;
+  if (!isPathValid(db.settings.ffmpegPath) || (db.settings.ffmpegPath === ffmpegPath && fs.existsSync(sysFfmpeg))) {
+    console.log(`[System] FFmpeg path updated (${db.settings.ffmpegPath}) -> ${preferredFfmpeg}`);
+    db.settings.ffmpegPath = preferredFfmpeg;
     changed = true;
   }
-  if (!isPathValid(db.settings.ffprobePath)) {
-    console.log(`[System] FFprobe path invalid (${db.settings.ffprobePath}), resetting to static binary`);
-    db.settings.ffprobePath = staticFfprobe;
+  if (!isPathValid(db.settings.ffprobePath) || (db.settings.ffprobePath === staticFfprobe && fs.existsSync(sysFfprobe))) {
+    console.log(`[System] FFprobe path updated (${db.settings.ffprobePath}) -> ${preferredFfprobe}`);
+    db.settings.ffprobePath = preferredFfprobe;
     changed = true;
   }
 
@@ -193,11 +198,16 @@ interface StreamMetadata {
   format?: string;
   sampleRate?: string;
   channels?: number;
+  videoCodec?: string;
+  resolution?: string;
 }
 
 interface VolumePoint {
   timestamp: string;
   volume: number;
+  leftVolume?: number;
+  rightVolume?: number;
+  blackPercent?: number;
 }
 
 interface Stream {
@@ -208,10 +218,16 @@ interface Stream {
   interval: number; // in seconds
   sampleDuration?: number; // duration to sample in seconds
   volumeThreshold?: number; // dB threshold for silence
+  blackScreenDetection?: boolean; // enable black screen detection for video streams
+  blackThreshold?: number; // % of black pixels to trigger alarm (default 90)
   failureThreshold?: number; // Number of consecutive failures before alert
   failureCount?: number; // Current consecutive failure count
-  status: "online" | "silent" | "offline" | "checking" | "error" | "paused";
+  status: "online" | "silent" | "black" | "offline" | "checking" | "error" | "paused";
   lastVolume?: number;
+  lastLeftVolume?: number;
+  lastRightVolume?: number;
+  lastBlackPercent?: number | null;
+  hasVideo?: boolean;
   volumeHistory?: VolumePoint[];
   paused?: boolean;
   lastChecked?: string;
@@ -255,7 +271,32 @@ let globalSettings: any = {};
 let ffmpegAvailable = false;
 let wwbClient: any = null;
 let wwbQrCode: string | null = null;
-let wwbStatus: "disconnected" | "connecting" | "qr" | "ready" = "disconnected";
+let wwbStatus: "disconnected" | "connecting" | "qr" | "authenticated" | "ready" = "disconnected";
+let wwbLoadingPercent: number | null = null;
+
+async function ensureWwbReady(waitMs = 1000): Promise<boolean> {
+  if (!wwbClient?.pupPage) return false;
+  const deadline = Date.now() + waitMs;
+  while (Date.now() <= deadline) {
+    try {
+      const hasWWebJS = await wwbClient.pupPage.evaluate(
+        () => typeof (window as any).WWebJS?.getChat === "function"
+      );
+      if (hasWWebJS) {
+        if (wwbStatus !== "ready") {
+          wwbStatus = "ready";
+          wwbQrCode = null;
+        }
+        return true;
+      }
+    } catch {
+      return false;
+    }
+    if (Date.now() >= deadline) break;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  return false;
+}
 
 // WhatsApp Web Initializer
 async function initWhatsAppWeb() {
@@ -263,48 +304,78 @@ async function initWhatsAppWeb() {
   
   console.log("[WhatsApp] Initializing WhatsApp Web...");
   wwbStatus = "connecting";
+  wwbLoadingPercent = null;
   
   wwbClient = new Client({
     authStrategy: new LocalAuth(),
+    authTimeoutMs: 60000,
     puppeteer: {
-      args: ['--no-sandbox', '--disable-setuid-sandbox'],
+      args: [
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-dev-shm-usage',
+        '--disable-gpu',
+        '--disable-extensions',
+        '--no-first-run'
+      ],
       handleSIGINT: false,
     }
   });
 
-  wwbClient.on('qr', async (qr) => {
+  wwbClient.on('qr', async (qr: string) => {
     console.log("[WhatsApp] QR Received");
     wwbStatus = "qr";
+    wwbLoadingPercent = null;
     wwbQrCode = await qrcode.toDataURL(qr);
+  });
+
+  wwbClient.on('loading_screen', (percent: number, message: string) => {
+    console.log(`[WhatsApp] Loading ${percent}% (${message})`);
+    wwbLoadingPercent = typeof percent === 'number' ? percent : null;
+    if (wwbStatus === "qr" || wwbStatus === "connecting") {
+      wwbStatus = "authenticated";
+      wwbQrCode = null;
+    }
+  });
+
+  wwbClient.on('authenticated', () => {
+    console.log("[WhatsApp] Authenticated, waiting for client ready...");
+    if (wwbStatus !== "ready") {
+      wwbStatus = "authenticated";
+    }
+    wwbQrCode = null;
   });
 
   wwbClient.on('ready', () => {
     console.log("[WhatsApp] Client is ready!");
     wwbStatus = "ready";
+    wwbLoadingPercent = 100;
     wwbQrCode = null;
   });
 
-  wwbClient.on('authenticated', () => {
-    console.log("[WhatsApp] Authenticated");
-  });
-
-  wwbClient.on('auth_failure', (msg) => {
+  wwbClient.on('auth_failure', (msg: string) => {
     console.error("[WhatsApp] Auth failure", msg);
     wwbStatus = "disconnected";
+    wwbLoadingPercent = null;
+    wwbQrCode = null;
     wwbClient = null;
   });
 
-  wwbClient.on('disconnected', (reason) => {
+  wwbClient.on('disconnected', (reason: string) => {
     console.log("[WhatsApp] Disconnected", reason);
     wwbStatus = "disconnected";
+    wwbLoadingPercent = null;
+    wwbQrCode = null;
     wwbClient = null;
   });
 
   try {
     await wwbClient.initialize();
   } catch (e: any) {
-    console.error("[WhatsApp] Initialization error", e.message);
+    console.error("[WhatsApp] Initialization error", e?.message || e);
     wwbStatus = "disconnected";
+    wwbLoadingPercent = null;
+    wwbQrCode = null;
     wwbClient = null;
   }
 }
@@ -382,7 +453,7 @@ async function sendAlert(stream: Stream, issue: string) {
 
   // Pushover
   if (stream.alertSettings?.pushover?.enabled && stream.alertSettings.pushover.contactIds?.length) {
-    const token = creds.pushoverApiToken || process.env.PUSHOVER_API_TOKEN;
+    const token = creds.pushoverAppToken || creds.pushoverApiToken || process.env.PUSHOVER_API_TOKEN;
     if (token) {
       const selectedContacts = contacts.filter((c: any) => stream.alertSettings!.pushover!.contactIds.includes(c.id) && c.pushoverKey);
       for (const contact of selectedContacts) {
@@ -403,11 +474,14 @@ async function sendAlert(stream: Stream, issue: string) {
 
   // Email
   if (stream.alertSettings?.email?.enabled && stream.alertSettings.email.contactIds?.length) {
-    const { smtpHost, smtpUser, smtpPass, smtpPort } = creds;
+    const smtpHost = creds.smtp?.host || creds.smtpHost;
+    const smtpPort = creds.smtp?.port || creds.smtpPort || "587";
+    const smtpUser = creds.smtp?.user || creds.smtpUser;
+    const smtpPass = creds.smtp?.pass || creds.smtpPass;
     if (smtpHost && smtpUser && smtpPass) {
       const transporter = nodemailer.createTransport({
-        host: smtpHost, port: parseInt(smtpPort || "587"),
-        secure: smtpPort === "465", auth: { user: smtpUser, pass: smtpPass }
+        host: smtpHost, port: parseInt(smtpPort.toString()),
+        secure: smtpPort.toString() === "465", auth: { user: smtpUser, pass: smtpPass }
       });
       const selectedContacts = contacts.filter((c: any) => stream.alertSettings!.email!.contactIds.includes(c.id) && c.email);
       for (const contact of selectedContacts) {
@@ -429,20 +503,35 @@ async function sendAlert(stream: Stream, issue: string) {
   if (stream.alertSettings?.whatsapp?.enabled && stream.alertSettings.whatsapp.contactIds?.length) {
     const selectedContacts = contacts.filter((c: any) => stream.alertSettings!.whatsapp!.contactIds.includes(c.id) && c.whatsappNumber);
     
-    // Method 1: WhatsApp Web (Priority if ready)
-    if (wwbStatus === "ready" && wwbClient) {
+    // Method 1: WhatsApp Web (Priority if ready & WWebJS injected)
+    const canUseWwb =
+      wwbClient &&
+      (wwbStatus === "ready" || wwbStatus === "authenticated") &&
+      (await ensureWwbReady(wwbStatus === "authenticated" ? 8000 : 1000));
+
+    if (canUseWwb) {
       for (const contact of selectedContacts) {
         try {
-          // Format number for whatsapp-web.js (usually 905xxxxxxxxx@c.us)
-          let cleanNum = contact.whatsappNumber.replace(/\D/g, "");
-          if (!cleanNum.includes("@")) cleanNum += "@c.us";
-          await wwbClient.sendMessage(cleanNum, message);
+          const digits = contact.whatsappNumber.replace(/\D/g, "");
+          let targetId = contact.whatsappNumber.includes("@")
+            ? contact.whatsappNumber
+            : `${digits}@c.us`;
+          if (!contact.whatsappNumber.includes("@") && typeof wwbClient.getNumberId === "function") {
+            const numberDetails = await wwbClient.getNumberId(digits).catch(() => null);
+            if (numberDetails?._serialized) {
+              targetId = numberDetails._serialized;
+            }
+          }
+          await wwbClient.sendMessage(targetId, message, { sendSeen: false });
           console.log(`[Alert] WhatsApp Web sent to ${contact.whatsappNumber}`);
         } catch (e: any) {
-          console.error(`[Alert] WhatsApp Web failed for ${contact.whatsappNumber}:`, e.message);
+          console.error(`[Alert] WhatsApp Web failed for ${contact.whatsappNumber}:`, e?.message || e);
         }
       }
     } else {
+      if (wwbClient && wwbStatus !== "disconnected") {
+        console.warn(`[Alert] WhatsApp Web not ready yet (status: ${wwbStatus}), skipping direct send.`);
+      }
     // Method 2: Twilio Fallback
     const twilioConf = creds.twilio || {};
     const { accountSid, authToken, fromNumber, whatsappContentSid, whatsappTemplate } = twilioConf;
@@ -494,6 +583,10 @@ async function sendAlert(stream: Stream, issue: string) {
     db.streams[sIdx].lastAlertSent = updateData.lastAlertSent;
     saveDB();
   }
+  const memIdx = streams.findIndex(s => s.id.toString() === stream.id.toString());
+  if (memIdx !== -1) {
+    streams[memIdx].lastAlertSent = updateData.lastAlertSent || undefined;
+  }
 }
 
 async function updateStreamStatus(streamId: string, data: Partial<Stream>) {
@@ -502,6 +595,99 @@ async function updateStreamStatus(streamId: string, data: Partial<Stream>) {
     db.streams[sIdx] = { ...db.streams[sIdx], ...data };
     saveDB();
   }
+  const memIdx = streams.findIndex(s => s.id.toString() === streamId.toString());
+  if (memIdx !== -1) {
+    streams[memIdx] = { ...streams[memIdx], ...data };
+  }
+}
+
+const BROWSER_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+
+async function sampleDirectStream(url: string, durationSec: number, destPath: string): Promise<{ icyBitrate?: string; contentType?: string }> {
+  const controller = new AbortController();
+  const response = await axios.get(url, {
+    responseType: "stream",
+    timeout: 12000,
+    signal: controller.signal,
+    maxRedirects: 5,
+    headers: {
+      'User-Agent': BROWSER_USER_AGENT,
+      'Icy-MetaData': '0',
+      'Accept': '*/*'
+    }
+  });
+
+  const icyBitrate = response.headers['icy-br'] ? `${response.headers['icy-br']} kbps` : undefined;
+  const contentType = response.headers['content-type'] as string | undefined;
+
+  let bytesWritten = 0;
+  await new Promise<void>((resolve, reject) => {
+    const fileStream = fs.createWriteStream(destPath);
+    const dataStream = response.data;
+    let settled = false;
+
+    const cleanup = () => {
+      clearTimeout(sampleTimer);
+      clearTimeout(inactivityTimer);
+      try { dataStream.destroy(); } catch {}
+      try { fileStream.end(); } catch {}
+    };
+
+    const finishSuccess = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      controller.abort();
+      if (bytesWritten < 256) {
+        reject(new Error("Stream returned insufficient audio data"));
+      } else {
+        resolve();
+      }
+    };
+
+    const fail = (err: any) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      controller.abort();
+      reject(err);
+    };
+
+    const sampleTimer = setTimeout(() => {
+      finishSuccess();
+    }, Math.max(1, durationSec) * 1000);
+
+    let inactivityTimer = setTimeout(() => {
+      fail(new Error("Stream timed out waiting for audio data"));
+    }, 10000);
+
+    dataStream.on('data', (chunk: Buffer) => {
+      bytesWritten += chunk.length;
+      clearTimeout(inactivityTimer);
+      inactivityTimer = setTimeout(() => {
+        finishSuccess();
+      }, 5000);
+    });
+
+    dataStream.on('end', () => {
+      if (bytesWritten >= 256) finishSuccess();
+      else fail(new Error("Stream closed unexpectedly with no audio data"));
+    });
+
+    dataStream.on('error', (err: any) => {
+      if (settled) return;
+      if (bytesWritten >= 256 && (err?.code === 'ERR_CANCELED' || err?.name === 'AbortError' || err?.name === 'CanceledError')) {
+        finishSuccess();
+      } else {
+        fail(err);
+      }
+    });
+
+    fileStream.on('error', fail);
+    dataStream.pipe(fileStream);
+  });
+
+  return { icyBitrate, contentType };
 }
 
 async function checkStream(stream: Stream) {
@@ -517,60 +703,29 @@ async function checkStream(stream: Stream) {
   });
 
   const tempFile = path.join(process.cwd(), `temp_${stream.id}.bin`);
+  let headerHints: { icyBitrate?: string; contentType?: string } = {};
 
   try {
-    // 0. Get Metadata if not already present or every few checks
-    if (!stream.metadata || Math.random() > 0.9) {
-      console.log(`[Monitor] Fetching metadata for: ${stream.name}`);
-      ffmpeg.ffprobe(stream.url, [
-        '-headers', 'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36\r\n',
-        '-timeout', '5000000', // 5 seconds in microseconds
-        '-rw_timeout', '5000000'
-      ], (err, metadata) => {
-        if (err) {
-          console.error(`[Metadata] FFprobe error for ${stream.name}:`, err.message);
-          return;
-        }
-        if (metadata && metadata.streams) {
-          const audioStream = metadata.streams.find(s => s.codec_type === 'audio');
-          if (audioStream) {
-            const meta = {
-              codec: audioStream.codec_name || "Unknown",
-              bitrate: audioStream.bit_rate ? `${(parseInt(audioStream.bit_rate) / 1000).toFixed(0)} kbps` : (audioStream.sample_rate ? "Variable" : "Unknown"),
-              format: metadata.format?.format_long_name?.split(',')[0] || "Unknown",
-              sampleRate: audioStream.sample_rate ? `${audioStream.sample_rate} Hz` : "Unknown",
-              channels: audioStream.channels ? audioStream.channels.toString() : "Unknown"
-            };
-            console.log(`[Metadata] Updated for ${stream.name}:`, meta.codec);
-            updateStreamStatus(stream.id, { metadata: meta });
-          }
-        }
-      });
-    }
-
     // 1. Detect stream type (HLS vs Direct)
-    // We'll check the URL extension or try a HEAD request
     let isHls = stream.url.toLowerCase().includes(".m3u8");
     
     if (!isHls) {
       try {
         const head = await axios.head(stream.url, { 
           timeout: 5000, 
-          headers: { 
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36' 
-          } 
+          headers: { 'User-Agent': BROWSER_USER_AGENT } 
         });
-        const contentType = head.headers['content-type'] || "";
+        const contentType = (head.headers['content-type'] || "").toLowerCase();
         if (contentType.includes("mpegurl") || contentType.includes("apple.mpegurl")) {
           isHls = true;
         }
-      } catch (e) {
-        // Fallback to URL check if HEAD fails
+      } catch {
+        // Many Icecast/Shoutcast servers reject HEAD; fall back to direct stream GET
       }
     }
 
     if (isHls) {
-      // --- HLS Logic (Existing) ---
+      // --- HLS Logic ---
       let currentUrl = stream.url;
       let m3u8Content = "";
       let isMediaPlaylist = false;
@@ -581,22 +736,26 @@ async function checkStream(stream: Stream) {
         attempts++;
         const response = await axios.get(currentUrl, { 
           timeout: 10000,
-          headers: { 
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36' 
-          } 
+          headers: { 'User-Agent': BROWSER_USER_AGENT } 
         });
         m3u8Content = response.data;
 
-        if (m3u8Content.includes("#EXT-X-STREAM-INF")) {
+        if (typeof m3u8Content === "string" && m3u8Content.includes("#EXT-X-STREAM-INF")) {
           const lines = m3u8Content.split("\n");
-          let variantUrl = "";
+          const variants: { inf: string; uri: string }[] = [];
+          let lastInf = "";
           for (let i = 0; i < lines.length; i++) {
             const line = lines[i].trim();
-            if (line && !line.startsWith("#")) {
-              variantUrl = line;
-              break;
+            if (line.startsWith("#EXT-X-STREAM-INF")) {
+              lastInf = line;
+            } else if (line && !line.startsWith("#")) {
+              variants.push({ inf: lastInf, uri: line });
+              lastInf = "";
             }
           }
+          // Prefer a variant with RESOLUTION= so TV streams don't pick audio-only tracks
+          const videoVariant = variants.find(v => /RESOLUTION=\d+x\d+/i.test(v.inf));
+          const variantUrl = (videoVariant || variants[0])?.uri || "";
           if (!variantUrl) throw new Error("No variant found in master playlist");
           if (!variantUrl.startsWith("http")) {
             const baseUrl = currentUrl.substring(0, currentUrl.lastIndexOf("/") + 1);
@@ -604,7 +763,7 @@ async function checkStream(stream: Stream) {
           } else {
             currentUrl = variantUrl;
           }
-        } else if (m3u8Content.includes("#EXTINF")) {
+        } else if (typeof m3u8Content === "string" && m3u8Content.includes("#EXTINF")) {
           isMediaPlaylist = true;
         } else {
           throw new Error("Invalid M3U8 content");
@@ -615,130 +774,287 @@ async function checkStream(stream: Stream) {
 
       const lines = m3u8Content.split("\n");
       let chunkUrl = "";
+      let mapUrl = "";
       for (let i = lines.length - 1; i >= 0; i--) {
         const line = lines[i].trim();
-        if (line && !line.startsWith("#")) {
+        if (!chunkUrl && line && !line.startsWith("#")) {
           chunkUrl = line;
-          break;
         }
+        if (!mapUrl && line.startsWith("#EXT-X-MAP:")) {
+          const uriMatch = line.match(/URI="([^"]+)"/i);
+          if (uriMatch) mapUrl = uriMatch[1];
+        }
+        if (chunkUrl && mapUrl) break;
       }
       if (!chunkUrl) throw new Error("No chunks found in media playlist");
+      const baseUrl = currentUrl.substring(0, currentUrl.lastIndexOf("/") + 1);
       if (!chunkUrl.startsWith("http")) {
-        const baseUrl = currentUrl.substring(0, currentUrl.lastIndexOf("/") + 1);
         chunkUrl = new URL(chunkUrl, baseUrl).toString();
+      }
+
+      const buffers: Buffer[] = [];
+      if (mapUrl) {
+        if (!mapUrl.startsWith("http")) {
+          mapUrl = new URL(mapUrl, baseUrl).toString();
+        }
+        try {
+          const mapRes = await axios.get(mapUrl, {
+            responseType: "arraybuffer",
+            timeout: 10000,
+            headers: { 'User-Agent': BROWSER_USER_AGENT }
+          });
+          buffers.push(Buffer.from(mapRes.data));
+        } catch {
+          // Proceed with media chunk if init map fails
+        }
       }
 
       const chunkResponse = await axios.get(chunkUrl, { 
         responseType: "arraybuffer", 
         timeout: 15000,
-        headers: { 
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36' 
-        } 
+        headers: { 'User-Agent': BROWSER_USER_AGENT } 
       });
-      fs.writeFileSync(tempFile, Buffer.from(chunkResponse.data));
+      buffers.push(Buffer.from(chunkResponse.data));
+      fs.writeFileSync(tempFile, Buffer.concat(buffers));
     } else {
-      // --- Direct Stream Logic (Icecast/Shoutcast) ---
+      // --- Direct Stream Logic (Icecast/Shoutcast) via Node.js HTTP stream ---
       const duration = stream.sampleDuration || 5;
       console.log(`[Monitor] Sampling direct stream (${duration}s): ${stream.url}`);
-      
-      await new Promise<void>((resolve, reject) => {
-        ffmpeg(stream.url)
-          .inputOptions([
-            '-headers', 'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36\r\n',
-            '-timeout', '10000000', // 10s
-            '-reconnect', '1',
-            '-reconnect_streamed', '1',
-            '-reconnect_delay_max', '2',
-            `-t ${duration}`, 
-            '-threads 1'
-          ])
-          .output(tempFile)
-          .on("error", (err) => {
-            console.error(`[Monitor] FFmpeg sampling error for ${stream.name}:`, err.message);
-            reject(err);
-          })
-          .on("end", () => resolve())
-          .run();
-      });
+      headerHints = await sampleDirectStream(stream.url, duration, tempFile);
+    }
+
+    // Check if paused mid-sampling
+    const latestBeforeAnalyze = db.streams.find(s => s.id.toString() === stream.id.toString());
+    if (latestBeforeAnalyze?.paused) {
+      console.log(`[Monitor] Stream ${stream.name} was paused mid-check, aborting result update.`);
+      return;
     }
 
     // --- Analyze the captured file (tempFile) ---
     if (fs.existsSync(tempFile)) {
-      // 1. Analyze Metadata (Codec, Bitrate, Channels)
-      await new Promise<void>((resolve) => {
+      // 1. Analyze Metadata (Audio & Video)
+      const probeInfo = await new Promise<{ hasAudio: boolean; hasVideo: boolean }>((resolve) => {
         ffmpeg.ffprobe(tempFile, (err, metadata) => {
           if (!err && metadata && metadata.streams) {
             const audioStream = metadata.streams.find(s => s.codec_type === 'audio');
-            if (audioStream) {
-              const meta = {
-                codec: audioStream.codec_name || "Unknown",
-                bitrate: audioStream.bit_rate ? `${(parseInt(audioStream.bit_rate) / 1000).toFixed(0)} kbps` : "Unknown",
-                format: metadata.format?.format_long_name?.split(',')[0] || "Unknown",
-                sampleRate: audioStream.sample_rate ? `${audioStream.sample_rate} Hz` : "Unknown",
-                channels: audioStream.channels || 0
+            const imageCodecs = new Set(['mjpeg', 'png', 'bmp', 'gif', 'webp']);
+            const videoStream = metadata.streams.find(
+              s => s.codec_type === 'video' && !s.disposition?.attached_pic && !imageCodecs.has((s.codec_name || '').toLowerCase())
+            );
+
+            if (audioStream || videoStream) {
+              const rawBitrate = audioStream?.bit_rate || videoStream?.bit_rate || metadata.format?.bit_rate;
+              const meta: StreamMetadata = {
+                codec: audioStream?.codec_name || videoStream?.codec_name || "Unknown",
+                bitrate: rawBitrate ? `${(parseInt(rawBitrate.toString()) / 1000).toFixed(0)} kbps` : (headerHints.icyBitrate || "Unknown"),
+                format: metadata.format?.format_long_name?.split(',')[0] || headerHints.contentType || "Unknown",
+                sampleRate: audioStream?.sample_rate ? `${audioStream.sample_rate} Hz` : "N/A",
+                channels: audioStream?.channels || 0,
+                ...(videoStream ? {
+                  videoCodec: videoStream.codec_name || "Unknown",
+                  resolution: videoStream.width && videoStream.height ? `${videoStream.width}x${videoStream.height}` : undefined
+                } : {})
               };
-              updateStreamStatus(stream.id, { metadata: meta });
+              updateStreamStatus(stream.id, { metadata: meta, hasVideo: !!videoStream });
             }
+            resolve({ hasAudio: !!audioStream, hasVideo: !!videoStream });
+            return;
           }
-          resolve();
+          resolve({ hasAudio: true, hasVideo: false });
         });
       });
 
-      // 2. Analyze Volume
-      const volumeResult = await new Promise<{ maxVolume: number } | null>((resolve) => {
-        ffmpeg(tempFile)
-          .audioFilters("volumedetect")
-          .format("null")
-          .on("error", () => resolve(null))
-          .on("end", (stdout, stderr) => {
-            const match = stderr.match(/max_volume: ([\-\d\.]+) dB/);
-            if (match) {
-              resolve({ maxVolume: parseFloat(match[1]) });
-            } else {
-              resolve(null);
-            }
+      const ffmpegBin = globalSettings.ffmpegPath || ffmpegPath || "ffmpeg";
+
+      // 2. Analyze Volume (Left & Right channels separately)
+      const parseDb = (raw: string) => (raw === "-inf" ? -100 : Math.max(-100, parseFloat(raw)));
+
+      const volumeResult = probeInfo.hasAudio
+        ? await new Promise<{ maxVolume: number; leftVolume: number; rightVolume: number } | null>((resolve) => {
+            execFile(
+              ffmpegBin,
+              [
+                "-y",
+                "-i",
+                tempFile,
+                "-filter_complex",
+                "[0:a]aformat=channel_layouts=stereo,channelsplit=channel_layout=stereo[L][R];[L]volumedetect[outL];[R]volumedetect[outR]",
+                "-map",
+                "[outL]",
+                "-f",
+                "null",
+                "-",
+                "-map",
+                "[outR]",
+                "-f",
+                "null",
+                "-"
+              ],
+              { timeout: 20000, maxBuffer: 1024 * 1024 * 4 },
+              (err, _stdout, stderr) => {
+                const output = stderr || "";
+                const regex = /\[Parsed_volumedetect_(\d+)[^\]]*\]\s*max_volume:\s*([-\d\.]+|-inf)\s*dB/g;
+                const channelMap = new Map<number, number>();
+                let m: RegExpExecArray | null;
+                while ((m = regex.exec(output)) !== null) {
+                  channelMap.set(parseInt(m[1], 10), parseDb(m[2]));
+                }
+
+                if (channelMap.size >= 2) {
+                  const sorted = Array.from(channelMap.entries()).sort((a, b) => a[0] - b[0]);
+                  const leftVolume = sorted[0][1];
+                  const rightVolume = sorted[1][1];
+                  const maxVolume = Math.max(leftVolume, rightVolume);
+                  resolve({ maxVolume, leftVolume, rightVolume });
+                  return;
+                }
+
+                if (err) {
+                  console.error(`[Monitor] Stereo volume detect fallback for ${stream.name}:`, err.message);
+                }
+
+                // Fallback to single volumedetect
+                let stderrData = "";
+                ffmpeg(tempFile)
+                  .audioFilters("volumedetect")
+                  .format("null")
+                  .output("-")
+                  .on("stderr", (line: string) => {
+                    stderrData += line + "\n";
+                  })
+                  .on("error", (fbErr) => {
+                    console.error(`[Monitor] Volume detect error for ${stream.name}:`, fbErr.message);
+                    resolve(null);
+                  })
+                  .on("end", () => {
+                    const match = stderrData.match(/max_volume:\s*([-\d\.]+|-inf)\s*dB/);
+                    if (match) {
+                      const v = parseDb(match[1]);
+                      resolve({ maxVolume: v, leftVolume: v, rightVolume: v });
+                    } else {
+                      resolve(null);
+                    }
+                  })
+                  .run();
+              }
+            );
           })
-          .save("null");
-      });
+        : null;
 
+      // 3. Analyze Video Black Screen (for video/TV streams when enabled)
+      const blackThreshold = stream.blackThreshold ?? 90;
+      const shouldCheckBlack = probeInfo.hasVideo && stream.blackScreenDetection !== false;
+      const blackResult = shouldCheckBlack
+        ? await new Promise<{ avgBlackPercent: number; isBlack: boolean } | null>((resolve) => {
+            execFile(
+              ffmpegBin,
+              [
+                "-y",
+                "-i",
+                tempFile,
+                "-an",
+                "-vf",
+                "fps=2,scale=320:-2,blackframe=amount=0:threshold=32",
+                "-f",
+                "null",
+                "-"
+              ],
+              { timeout: 20000, maxBuffer: 1024 * 1024 * 4 },
+              (err, _stdout, stderr) => {
+                const output = stderr || "";
+                const values: number[] = [];
+                const regex = /pblack:\s*(\d+)/g;
+                let m: RegExpExecArray | null;
+                while ((m = regex.exec(output)) !== null) {
+                  values.push(parseInt(m[1], 10));
+                }
+
+                if (values.length > 0) {
+                  const avgBlackPercent = Math.round((values.reduce((a, b) => a + b, 0) / values.length) * 10) / 10;
+                  const blackFrames = values.filter(v => v >= blackThreshold).length;
+                  const isBlack = avgBlackPercent >= blackThreshold || (blackFrames / values.length >= 0.8);
+                  resolve({ avgBlackPercent, isBlack });
+                  return;
+                }
+
+                if (err) {
+                  console.error(`[Monitor] Black screen detect error for ${stream.name}:`, err.message);
+                }
+                resolve(null);
+              }
+            );
+          })
+        : null;
+
+      const latestBeforeSave = db.streams.find(s => s.id.toString() === stream.id.toString());
+      if (latestBeforeSave?.paused) return;
+
+      const threshold = stream.volumeThreshold ?? -50;
+      const failureThreshold = stream.failureThreshold || 1;
+      const isSilent = volumeResult ? volumeResult.maxVolume < threshold : false;
+      const isBlack = blackResult ? blackResult.isBlack : false;
+
+      // Update history (last 100) if we have volume or black measurements
+      let filteredHistory = stream.volumeHistory || [];
       if (volumeResult) {
-        const threshold = stream.volumeThreshold || -50;
-        const failureThreshold = stream.failureThreshold || 1;
-        const maxVolume = volumeResult.maxVolume;
-
-        // Update history
-        const history = [...(stream.volumeHistory || [])];
-        history.push({ timestamp: new Date().toISOString(), volume: maxVolume });
+        const history = [...filteredHistory];
+        history.push({
+          timestamp: new Date().toISOString(),
+          volume: volumeResult.maxVolume,
+          leftVolume: volumeResult.leftVolume,
+          rightVolume: volumeResult.rightVolume,
+          ...(blackResult ? { blackPercent: blackResult.avgBlackPercent } : {})
+        });
         const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
-        const filteredHistory = history.filter(p => new Date(p.timestamp) > oneDayAgo).slice(-100);
+        filteredHistory = history.filter(p => new Date(p.timestamp) > oneDayAgo).slice(-100);
+      }
 
-        if (maxVolume < threshold) {
-          const newCount = (stream.failureCount || 0) + 1;
-          await updateStreamStatus(stream.id, {
-            status: "silent",
-            lastVolume: maxVolume,
-            volumeHistory: filteredHistory,
-            failureCount: newCount
-          });
-          
-          if (newCount >= failureThreshold) {
-            sendAlert(stream, "SILENT");
-          }
-        } else {
-          const wasInError = !!stream.lastAlertSent;
-          await updateStreamStatus(stream.id, {
-            status: "online",
-            lastVolume: maxVolume,
-            volumeHistory: filteredHistory,
-            failureCount: 0
-          });
-          if (wasInError) {
-            sendAlert(stream, "RESOLVED");
-          }
+      const commonUpdates: Partial<Stream> = {
+        hasVideo: probeInfo.hasVideo,
+        lastBlackPercent: blackResult ? blackResult.avgBlackPercent : (probeInfo.hasVideo ? stream.lastBlackPercent ?? null : null),
+        ...(volumeResult ? {
+          lastVolume: volumeResult.maxVolume,
+          lastLeftVolume: volumeResult.leftVolume,
+          lastRightVolume: volumeResult.rightVolume,
+          volumeHistory: filteredHistory,
+        } : {})
+      };
+
+      if (isBlack) {
+        const newCount = (stream.failureCount || 0) + 1;
+        const issueLabel = isSilent
+          ? `BLACK SCREEN (${blackResult!.avgBlackPercent}% black) & SILENT`
+          : `BLACK SCREEN (${blackResult!.avgBlackPercent}% black)`;
+        await updateStreamStatus(stream.id, {
+          ...commonUpdates,
+          status: "black",
+          failureCount: newCount,
+          lastError: `Screen is ${blackResult!.avgBlackPercent}% black (threshold: ${blackThreshold}%)`
+        });
+
+        if (newCount >= failureThreshold) {
+          sendAlert(stream, issueLabel);
+        }
+      } else if (isSilent) {
+        const newCount = (stream.failureCount || 0) + 1;
+        await updateStreamStatus(stream.id, {
+          ...commonUpdates,
+          status: "silent",
+          failureCount: newCount,
+          lastError: undefined
+        });
+
+        if (newCount >= failureThreshold) {
+          sendAlert(stream, "SILENT");
         }
       } else {
         const wasInError = !!stream.lastAlertSent;
-        await updateStreamStatus(stream.id, { status: "online", failureCount: 0 });
+        await updateStreamStatus(stream.id, {
+          ...commonUpdates,
+          status: "online",
+          failureCount: 0,
+          lastError: undefined
+        });
         if (wasInError) {
           sendAlert(stream, "RESOLVED");
         }
@@ -746,8 +1062,12 @@ async function checkStream(stream: Stream) {
     }
 
   } catch (error: any) {
+    const latestOnErr = db.streams.find(s => s.id.toString() === stream.id.toString());
+    if (latestOnErr?.paused) return;
+
     const threshold = stream.failureThreshold || 1;
     const newFailureCount = (stream.failureCount || 0) + 1;
+    console.warn(`[Monitor] Stream offline/unreachable for ${stream.name}:`, error.message);
     await updateStreamStatus(stream.id, { 
       status: "offline", 
       lastError: error.message, 
@@ -758,7 +1078,9 @@ async function checkStream(stream: Stream) {
       sendAlert(stream, "OFFLINE");
     }
   } finally {
-    if (fs.existsSync(tempFile)) fs.unlinkSync(tempFile);
+    if (fs.existsSync(tempFile)) {
+      try { fs.unlinkSync(tempFile); } catch {}
+    }
     console.log(`[Monitor] Finished check for: ${stream.name}`);
   }
 }
@@ -908,6 +1230,8 @@ app.post("/api/streams", authenticateToken, async (req: any, res) => {
       interval: data.interval,
       sampleDuration: data.sampleDuration || 5,
       volumeThreshold: data.volumeThreshold || -50,
+      blackScreenDetection: data.blackScreenDetection !== false,
+      blackThreshold: data.blackThreshold ?? 90,
       failureThreshold: data.failureThreshold || 1,
       alertSettings: data.alertSettings || {},
       status: "checking",
@@ -933,12 +1257,15 @@ app.put("/api/streams/:id", authenticateToken, async (req: any, res) => {
       return res.status(403).json({ error: "Forbidden" });
     }
 
-    const fields = ['name', 'url', 'interval', 'sampleDuration', 'volumeThreshold', 'failureThreshold', 'alertSettings', 'paused', 'forceCheck'];
+    const fields = ['name', 'url', 'interval', 'sampleDuration', 'volumeThreshold', 'blackScreenDetection', 'blackThreshold', 'failureThreshold', 'alertSettings', 'paused', 'forceCheck'];
     fields.forEach(f => {
       if (data[f] !== undefined) {
         db.streams[sIdx][f] = data[f];
       }
     });
+    if (data.paused === true) {
+      db.streams[sIdx].forceCheck = false;
+    }
 
     saveDB();
     res.json({ success: true });
@@ -991,7 +1318,26 @@ app.post("/api/contacts", authenticateToken, async (req: any, res) => {
     };
     db.contacts.push(newContact);
     saveDB();
-    res.json({ success: true, id: newContact.id });
+    res.json({ success: true, id: newContact.id, contact: newContact });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.put("/api/contacts/:id", authenticateToken, async (req: any, res) => {
+  const { id } = req.params;
+  const { name, email, pushoverKey, whatsappNumber } = req.body;
+  try {
+    const cIdx = db.contacts.findIndex(c => c.id.toString() === id.toString() && (c.userId.toString() === req.user.id.toString() || req.user.role === 'admin'));
+    if (cIdx === -1) return res.status(404).json({ error: "Contact not found" });
+
+    if (name !== undefined) db.contacts[cIdx].name = name;
+    if (email !== undefined) db.contacts[cIdx].email = email;
+    if (pushoverKey !== undefined) db.contacts[cIdx].pushoverKey = pushoverKey;
+    if (whatsappNumber !== undefined) db.contacts[cIdx].whatsappNumber = whatsappNumber;
+
+    saveDB();
+    res.json({ success: true, contact: db.contacts[cIdx] });
   } catch (error: any) {
     res.status(500).json({ error: error.message });
   }
@@ -1000,7 +1346,7 @@ app.post("/api/contacts", authenticateToken, async (req: any, res) => {
 app.delete("/api/contacts/:id", authenticateToken, async (req: any, res) => {
   const { id } = req.params;
   try {
-    const cIdx = db.contacts.findIndex(c => c.id.toString() === id.toString() && c.userId.toString() === req.user.id.toString());
+    const cIdx = db.contacts.findIndex(c => c.id.toString() === id.toString() && (c.userId.toString() === req.user.id.toString() || req.user.role === 'admin'));
     if (cIdx === -1) return res.status(404).json({ error: "Contact not found" });
     
     db.contacts.splice(cIdx, 1);
@@ -1054,7 +1400,12 @@ app.get("/api/logs", authenticateToken, async (req, res) => {
 });
 
 app.get("/api/whatsapp/status", authenticateToken, isAdmin, (req, res) => {
-  res.json({ status: wwbStatus, hasQr: !!wwbQrCode, qr: wwbQrCode });
+  res.json({
+    status: wwbStatus,
+    hasQr: !!wwbQrCode,
+    qr: wwbQrCode,
+    loadingPercent: wwbLoadingPercent
+  });
 });
 
 app.post("/api/whatsapp/init", authenticateToken, isAdmin, async (req, res) => {
@@ -1069,9 +1420,10 @@ app.post("/api/whatsapp/logout", authenticateToken, isAdmin, async (req, res) =>
       await wwbClient.destroy();
     } catch (e) {}
     wwbClient = null;
-    wwbStatus = "disconnected";
-    wwbQrCode = null;
   }
+  wwbStatus = "disconnected";
+  wwbLoadingPercent = null;
+  wwbQrCode = null;
   res.json({ success: true });
 });
 
@@ -1107,6 +1459,11 @@ async function startServer() {
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on http://localhost:${PORT}`);
     checkFfmpeg();
+    const sessionDir = path.join(process.cwd(), ".wwebjs_auth", "session");
+    if (fs.existsSync(sessionDir)) {
+      console.log("[WhatsApp] Existing session found, auto-initializing...");
+      initWhatsAppWeb();
+    }
   });
 }
 
