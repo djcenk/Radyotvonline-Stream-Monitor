@@ -1,0 +1,11 @@
+node_modules
+dist
+build
+.git
+.aistudio
+.wwebjs_auth
+.wwebjs_cache
+temp_*.bin
+*.log
+.env*
+!.env.example

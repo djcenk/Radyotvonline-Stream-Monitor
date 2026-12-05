@@ -6,3 +6,6 @@ coverage/
 *.log
 .env*
 !.env.example
+.wwebjs_auth/
+.wwebjs_cache/
+temp_*.bin

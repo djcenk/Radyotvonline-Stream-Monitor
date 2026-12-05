@@ -32,9 +32,9 @@
           "enabled": true
         }
       },
-      "status": "online",
+      "status": "checking",
       "created_at": "2026-04-19T23:00:47.878Z",
-      "lastChecked": "2026-12-04T21:50:58.941Z",
+      "lastChecked": "2026-12-05T10:47:53.467Z",
       "failureCount": 0,
       "lastAlertSent": null,
       "forceCheck": false,
@@ -46,7 +46,7 @@
         "sampleRate": "44100 Hz",
         "channels": 2
       },
-      "lastVolume": -2.8,
+      "lastVolume": -1.6,
       "volumeHistory": [
         {
           "timestamp": "2026-12-04T21:03:33.416Z",
@@ -109,10 +109,36 @@
           "volume": -2.8,
           "leftVolume": -2.8,
           "rightVolume": -2.8
+        },
+        {
+          "timestamp": "2026-12-05T10:39:59.334Z",
+          "volume": -1.6,
+          "leftVolume": -1.6,
+          "rightVolume": -1.9
+        },
+        {
+          "timestamp": "2026-12-05T10:40:59.269Z",
+          "volume": -1.8,
+          "leftVolume": -1.8,
+          "rightVolume": -1.9
+        },
+        {
+          "timestamp": "2026-12-05T10:45:55.794Z",
+          "volume": -2.3,
+          "leftVolume": -2.3,
+          "rightVolume": -2.5
+        },
+        {
+          "timestamp": "2026-12-05T10:46:54.253Z",
+          "volume": -1.6,
+          "leftVolume": -1.7,
+          "rightVolume": -1.6
         }
       ],
-      "lastLeftVolume": -2.8,
-      "lastRightVolume": -2.8
+      "lastLeftVolume": -1.7,
+      "lastRightVolume": -1.6,
+      "hasVideo": false,
+      "lastBlackPercent": null
     }
   ],
   "contacts": [],

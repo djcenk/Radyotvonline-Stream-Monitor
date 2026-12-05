@@ -61,6 +61,8 @@ import {
 
 // Removed Firebase imports
 
+const APP_VERSION = import.meta.env.VITE_APP_VERSION || "1.0.0";
+
 interface AppUser {
   id: string;
   email: string;
@@ -187,7 +189,9 @@ export default function App() {
           }
           if (isLogsOpen) {
             const res = await api.get("/api/logs");
-            setActiveLogs(res.data);
+            if (Array.isArray(res.data)) {
+              setActiveLogs(res.data);
+            }
           }
         } catch (e) {}
       };
@@ -230,7 +234,13 @@ export default function App() {
       return;
     }
     api.get("/api/auth/me")
-      .then(res => setAppUser(res.data))
+      .then(res => {
+        if (res.data && typeof res.data === "object" && res.data.id) {
+          setAppUser(res.data);
+        } else {
+          throw new Error("Invalid user payload");
+        }
+      })
       .catch(() => {
         setToken(null);
         localStorage.removeItem("token");
@@ -248,14 +258,16 @@ export default function App() {
           api.get("/api/streams"),
           api.get("/api/contacts")
         ]);
-        setStreams(streamsRes.data);
-        setContacts(contactsRes.data);
+        if (Array.isArray(streamsRes.data)) setStreams(streamsRes.data);
+        if (Array.isArray(contactsRes.data)) setContacts(contactsRes.data);
 
         if (appUser.role === "admin") {
           const usersRes = await api.get("/api/admin/users");
-          setAllUsers(usersRes.data);
+          if (Array.isArray(usersRes.data)) setAllUsers(usersRes.data);
           const settingsRes = await api.get("/api/settings");
-          setSettings(settingsRes.data);
+          if (settingsRes.data && typeof settingsRes.data === "object" && !Array.isArray(settingsRes.data)) {
+            setSettings(settingsRes.data);
+          }
         }
       } catch (error) {
         console.error("Polling error:", error);
@@ -303,7 +315,7 @@ export default function App() {
         setContacts(prev => [...prev, res.data.contact]);
       } else {
         const contactsRes = await api.get("/api/contacts");
-        setContacts(contactsRes.data);
+        if (Array.isArray(contactsRes.data)) setContacts(contactsRes.data);
       }
     } catch (error) {
       console.error("Error adding contact:", error);
@@ -317,7 +329,7 @@ export default function App() {
         setContacts(prev => prev.map(c => c.id === id ? res.data.contact : c));
       } else {
         const contactsRes = await api.get("/api/contacts");
-        setContacts(contactsRes.data);
+        if (Array.isArray(contactsRes.data)) setContacts(contactsRes.data);
       }
     } catch (error) {
       console.error("Error updating contact:", error);
@@ -382,7 +394,7 @@ export default function App() {
       await api.post("/api/streams", data);
       setIsAdding(false);
       const streamsRes = await api.get("/api/streams");
-      setStreams(streamsRes.data);
+      if (Array.isArray(streamsRes.data)) setStreams(streamsRes.data);
     } catch (e) {
       console.error("Add stream error:", e);
     }
@@ -394,7 +406,7 @@ export default function App() {
       await api.put(`/api/streams/${editingStream.id}`, data);
       setEditingStream(null);
       const streamsRes = await api.get("/api/streams");
-      setStreams(streamsRes.data);
+      if (Array.isArray(streamsRes.data)) setStreams(streamsRes.data);
     } catch (e) {
       console.error("Update stream error:", e);
     }
@@ -432,8 +444,7 @@ export default function App() {
   const handleTogglePauseAll = async (pause: boolean) => {
     try {
       setStreams(prev => prev.map(s => ({ ...s, paused: pause })));
-      const promises = streams.map(s => api.put(`/api/streams/${s.id}`, { paused: pause }));
-      await Promise.all(promises);
+      await api.put("/api/streams/bulk/pause", { paused: pause });
     } catch (e) {
       console.error("Pause all error:", e);
     }
@@ -544,7 +555,12 @@ export default function App() {
               <Radio className="text-white w-6 h-6" />
             </div>
             <div>
-              <h1 className="text-lg font-semibold text-slate-900 dark:text-white tracking-tight">RTO Stream Monitor</h1>
+              <div className="flex items-center gap-2">
+                <h1 className="text-lg font-semibold text-slate-900 dark:text-white tracking-tight">RTO Stream Monitor</h1>
+                <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-slate-100 dark:bg-white/5 text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-white/10">
+                  v{APP_VERSION}
+                </span>
+              </div>
               <div className="flex items-center gap-2">
                 <span className={cn(
                   "text-[9px] px-1.5 py-0.5 rounded font-bold tracking-tight uppercase",
@@ -662,7 +678,25 @@ export default function App() {
               Monitoring {streams.length} of {appUser.monitorLimit} allocated streams
             </p>
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            {streams.length > 0 && (() => {
+              const allPaused = streams.every(s => s.paused);
+              return (
+                <button
+                  type="button"
+                  onClick={() => handleTogglePauseAll(!allPaused)}
+                  className={cn(
+                    "flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold border transition-all active:scale-95",
+                    allPaused
+                      ? "bg-emerald-500/10 hover:bg-emerald-500/20 border-emerald-500/30 text-emerald-600 dark:text-emerald-400"
+                      : "bg-amber-500/10 hover:bg-amber-500/20 border-amber-500/30 text-amber-600 dark:text-amber-400"
+                  )}
+                >
+                  {allPaused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
+                  {allPaused ? "Resume All Monitors" : "Pause All Monitors"}
+                </button>
+              );
+            })()}
             <button 
               onClick={openAdd}
               disabled={streams.length >= appUser.monitorLimit && appUser.role !== 'admin'}
@@ -2332,9 +2366,12 @@ function Login({ onLogin, loading, error, setError, email, setEmail, password, s
           </button>
         </form>
 
-        <div className="mt-10 pt-8 border-t border-slate-100 dark:border-white/5 text-center">
+        <div className="mt-10 pt-8 border-t border-slate-100 dark:border-white/5 text-center space-y-2">
           <p className="text-xs text-slate-500 dark:text-slate-600">
             Forgot credentials? Contact system administrator.
+          </p>
+          <p className="text-[10px] font-mono text-slate-400 dark:text-slate-600">
+            RTO Stream Monitor v{APP_VERSION}
           </p>
         </div>
       </motion.div>

@@ -1,5 +1,4 @@
 import express from "express";
-import { createServer as createViteServer } from "vite";
 import path from "path";
 import fs from "fs";
 import { execFile } from "child_process";
@@ -46,6 +45,15 @@ let db: DB = {
   settings: {},
   logs: []
 };
+
+// --- Global State ---
+let streams: any[] = [];
+let globalSettings: any = {};
+let ffmpegAvailable = false;
+let wwbClient: any = null;
+let wwbQrCode: string | null = null;
+let wwbStatus: "disconnected" | "connecting" | "qr" | "authenticated" | "ready" = "disconnected";
+let wwbLoadingPercent: number | null = null;
 
 function validateAndFixSettings() {
   const staticFfprobe = (ffprobePath as any).path || ffprobePath;
@@ -142,7 +150,7 @@ function logActivity(type: string, message: string, streamId?: string) {
 const JWT_SECRET = process.env.JWT_SECRET || "fallback_secret_change_this";
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 app.use(cors());
 app.use(express.json());
@@ -277,15 +285,6 @@ interface GlobalSettings {
   };
 }
 
-// --- Global State ---
-let streams: Stream[] = [];
-let globalSettings: any = {};
-let ffmpegAvailable = false;
-let wwbClient: any = null;
-let wwbQrCode: string | null = null;
-let wwbStatus: "disconnected" | "connecting" | "qr" | "authenticated" | "ready" = "disconnected";
-let wwbLoadingPercent: number | null = null;
-
 async function ensureWwbReady(waitMs = 1000): Promise<boolean> {
   if (!wwbClient?.pupPage) return false;
   const deadline = Date.now() + waitMs;
@@ -318,10 +317,26 @@ async function initWhatsAppWeb() {
   wwbStatus = "connecting";
   wwbLoadingPercent = null;
   
+  const wwbDataPath = process.env.WWEBJS_DATA_PATH || path.join(process.cwd(), ".wwebjs_auth");
+  // Remove stale Chromium singleton locks left behind by prior containers/crashes
+  const sessionDir = path.join(wwbDataPath, "session");
+  for (const lockName of ["SingletonLock", "SingletonSocket", "SingletonCookie"]) {
+    const lockPath = path.join(sessionDir, lockName);
+    try {
+      fs.lstatSync(lockPath);
+      fs.unlinkSync(lockPath);
+    } catch {}
+  }
+
   wwbClient = new Client({
-    authStrategy: new LocalAuth(),
+    authStrategy: new LocalAuth(
+      process.env.WWEBJS_DATA_PATH ? { dataPath: process.env.WWEBJS_DATA_PATH } : undefined
+    ),
     authTimeoutMs: 60000,
     puppeteer: {
+      ...(process.env.PUPPETEER_EXECUTABLE_PATH
+        ? { executablePath: process.env.PUPPETEER_EXECUTABLE_PATH }
+        : {}),
       args: [
         '--no-sandbox',
         '--disable-setuid-sandbox',
@@ -1258,6 +1273,25 @@ app.post("/api/streams", authenticateToken, async (req: any, res) => {
   }
 });
 
+app.put("/api/streams/bulk/pause", authenticateToken, async (req: any, res) => {
+  const paused = !!req.body?.paused;
+  try {
+    db.streams.forEach((s: any) => {
+      if (req.user.role === 'admin' || s.userId.toString() === req.user.id.toString()) {
+        s.paused = paused;
+        if (paused) {
+          s.forceCheck = false;
+        }
+      }
+    });
+    saveDB();
+    await syncStreams();
+    res.json({ success: true, paused });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
 app.put("/api/streams/:id", authenticateToken, async (req: any, res) => {
   const { id } = req.params;
   const data = req.body;
@@ -1455,6 +1489,7 @@ app.post("/api/settings", authenticateToken, isAdmin, async (req, res) => {
 // Vite middleware setup
 async function startServer() {
   if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",
@@ -1471,7 +1506,8 @@ async function startServer() {
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on http://localhost:${PORT}`);
     checkFfmpeg();
-    const sessionDir = path.join(process.cwd(), ".wwebjs_auth", "session");
+    const wwbDataPath = process.env.WWEBJS_DATA_PATH || path.join(process.cwd(), ".wwebjs_auth");
+    const sessionDir = path.join(wwbDataPath, "session");
     if (fs.existsSync(sessionDir)) {
       console.log("[WhatsApp] Existing session found, auto-initializing...");
       initWhatsAppWeb();
