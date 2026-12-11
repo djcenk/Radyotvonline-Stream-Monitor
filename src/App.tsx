@@ -42,7 +42,9 @@ import {
   MonitorOff,
   Download,
   Upload,
-  FileJson
+  FileJson,
+  Search,
+  Maximize2
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { cn } from "./lib/utils";
@@ -164,6 +166,7 @@ export default function App() {
   const [wwbStatus, setWwbStatus] = useState<any>({ status: 'disconnected', hasQr: false, qr: null });
   const [isWwbLoading, setIsWwbLoading] = useState(false);
   const [activeLogs, setActiveLogs] = useState<any[]>([]);
+  const [isEventLogExpanded, setIsEventLogExpanded] = useState(true);
 
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     if (typeof window !== 'undefined') {
@@ -258,12 +261,14 @@ export default function App() {
 
     const fetchData = async () => {
       try {
-        const [streamsRes, contactsRes] = await Promise.all([
+        const [streamsRes, contactsRes, logsRes] = await Promise.all([
           api.get("/api/streams"),
-          api.get("/api/contacts")
+          api.get("/api/contacts"),
+          api.get("/api/logs")
         ]);
         if (Array.isArray(streamsRes.data)) setStreams(streamsRes.data);
         if (Array.isArray(contactsRes.data)) setContacts(contactsRes.data);
+        if (Array.isArray(logsRes.data)) setActiveLogs(logsRes.data);
 
         if (appUser.role === "admin") {
           const usersRes = await api.get("/api/admin/users");
@@ -282,6 +287,15 @@ export default function App() {
     const interval = setInterval(fetchData, 5000); // Poll every 5s
     return () => clearInterval(interval);
   }, [appUser, api]);
+
+  const handleClearLogs = async () => {
+    try {
+      await api.delete("/api/logs");
+      setActiveLogs([]);
+    } catch (error) {
+      console.error("Clear logs error:", error);
+    }
+  };
 
   const openEdit = (stream: Stream) => {
     setIsAdding(false);
@@ -700,10 +714,15 @@ export default function App() {
 
               <button 
                 onClick={() => setIsLogsOpen(true)}
-                className="p-2 rounded-lg border bg-slate-200 dark:bg-slate-800/50 border-slate-300 dark:border-white/5 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-all"
-                title="Activity Logs"
+                className="relative p-2 rounded-lg border bg-slate-200 dark:bg-slate-800/50 border-slate-300 dark:border-white/5 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-all"
+                title="Event Log"
               >
                 <List className="w-4 h-4" />
+                {activeLogs.length > 0 && (
+                  <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-blue-600 text-white text-[9px] font-bold flex items-center justify-center">
+                    {activeLogs.length > 99 ? "99+" : activeLogs.length}
+                  </span>
+                )}
               </button>
 
               <button 
@@ -802,6 +821,15 @@ export default function App() {
             </div>
           )}
         </div>
+
+        <EventLogPanel
+          logs={activeLogs}
+          isExpanded={isEventLogExpanded}
+          onToggleExpand={() => setIsEventLogExpanded(prev => !prev)}
+          onOpenModal={() => setIsLogsOpen(true)}
+          isAdmin={appUser.role === 'admin'}
+          onClear={handleClearLogs}
+        />
       </main>
 
       {/* Modals & Dialogs */}
@@ -835,7 +863,15 @@ export default function App() {
             onImport={handleImportBackup}
           />
         )}
-        {isLogsOpen && <LogsDialog key="system-logs-dialog" onClose={() => setIsLogsOpen(false)} logs={activeLogs} />}
+        {isLogsOpen && (
+          <LogsDialog
+            key="system-logs-dialog"
+            onClose={() => setIsLogsOpen(false)}
+            logs={activeLogs}
+            isAdmin={appUser.role === 'admin'}
+            onClear={handleClearLogs}
+          />
+        )}
         {isSettingsOpen && (
           <SettingsModal 
             key="global-settings-modal"
@@ -1708,39 +1744,279 @@ function AlertDestinationPanel({ type, icon, enabled, onToggle, contacts, select
   );
 }
 
-function LogsDialog({ onClose, logs }: { key?: React.Key; onClose: () => void; logs: any[] }) {
+function getEventBadgeStyle(type: string) {
+  switch (type) {
+    case "alert":
+      return "bg-rose-500/15 text-rose-500 border border-rose-500/20";
+    case "error":
+      return "bg-rose-500/10 text-rose-400 border border-rose-500/20";
+    case "warning":
+      return "bg-amber-500/15 text-amber-500 border border-amber-500/20";
+    case "recovery":
+      return "bg-emerald-500/15 text-emerald-500 border border-emerald-500/20";
+    case "system":
+    case "info":
+    default:
+      return "bg-blue-500/10 text-blue-500 border border-blue-500/20";
+  }
+}
+
+function filterEventLogs(logs: any[], filter: string, query: string) {
+  const q = query.trim().toLowerCase();
+  return logs.filter((log) => {
+    const t = String(log.type || "info").toLowerCase();
+    const matchesFilter =
+      filter === "all" ||
+      (filter === "alerts" && t === "alert") ||
+      (filter === "errors" && (t === "error" || t === "warning")) ||
+      (filter === "recovery" && t === "recovery") ||
+      (filter === "system" && (t === "system" || t === "info"));
+    if (!matchesFilter) return false;
+    if (!q) return true;
+    const msg = String(log.message || "").toLowerCase();
+    const name = String(log.streamName || "").toLowerCase();
+    return msg.includes(q) || name.includes(q) || t.includes(q);
+  });
+}
+
+function EventLogPanel({
+  logs,
+  isExpanded,
+  onToggleExpand,
+  onOpenModal,
+  isAdmin,
+  onClear,
+}: {
+  logs: any[];
+  isExpanded: boolean;
+  onToggleExpand: () => void;
+  onOpenModal: () => void;
+  isAdmin: boolean;
+  onClear: () => void;
+}) {
+  const [filter, setFilter] = useState<"all" | "alerts" | "errors" | "recovery" | "system">("all");
+  const [search, setSearch] = useState("");
+  const filtered = useMemo(() => filterEventLogs(logs, filter, search), [logs, filter, search]);
+
+  return (
+    <section className="mt-8 bg-white dark:bg-[#141414]/80 border border-slate-200 dark:border-white/5 rounded-2xl shadow-sm overflow-hidden">
+      <div className="px-5 py-4 border-b border-slate-200 dark:border-white/5 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <div className="w-9 h-9 rounded-xl bg-blue-500/10 border border-blue-500/20 flex items-center justify-center">
+            <List className="w-4 h-4 text-blue-500" />
+          </div>
+          <div>
+            <div className="flex items-center gap-2">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white tracking-tight">Event Log</h3>
+              <span className="text-[10px] font-mono font-semibold px-2 py-0.5 rounded bg-slate-100 dark:bg-white/5 text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-white/10">
+                {logs.length}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Live stream status changes, alerts, recoveries, and system events
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {isAdmin && logs.length > 0 && (
+            <button
+              type="button"
+              onClick={onClear}
+              className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-white/10 text-[11px] font-semibold text-rose-500 hover:bg-rose-500/10 transition-all flex items-center gap-1.5"
+              title="Clear Event Log"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              Clear
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onOpenModal}
+            className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-white/10 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/5 transition-all flex items-center gap-1.5"
+            title="Open Full Event Log Window"
+          >
+            <Maximize2 className="w-3.5 h-3.5" />
+            Pop Out
+          </button>
+          <button
+            type="button"
+            onClick={onToggleExpand}
+            className="p-1.5 rounded-lg border border-slate-200 dark:border-white/10 text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-white/5 transition-all"
+            title={isExpanded ? "Collapse Event Log" : "Expand Event Log"}
+          >
+            {isExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+          </button>
+        </div>
+      </div>
+
+      {isExpanded && (
+        <div className="p-4 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(["all", "alerts", "errors", "recovery", "system"] as const).map((tab) => (
+                <button
+                  key={tab}
+                  type="button"
+                  onClick={() => setFilter(tab)}
+                  className={cn(
+                    "px-2.5 py-1 rounded-lg text-[10px] font-bold uppercase tracking-wider border transition-all",
+                    filter === tab
+                      ? "bg-blue-600 border-blue-600 text-white"
+                      : "bg-slate-50 dark:bg-white/5 border-slate-200 dark:border-white/10 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
+                  )}
+                >
+                  {tab}
+                </button>
+              ))}
+            </div>
+
+            <div className="relative w-full sm:w-64">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Filter by stream or message..."
+                className="w-full bg-slate-50 dark:bg-black/40 border border-slate-200 dark:border-white/10 rounded-lg pl-8 pr-3 py-1.5 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-blue-500"
+              />
+            </div>
+          </div>
+
+          <div className="max-h-72 overflow-y-auto space-y-2 pr-1 custom-scrollbar">
+            {filtered.map((log) => (
+              <div
+                key={log.id}
+                className="px-3.5 py-2.5 rounded-xl border border-slate-100 dark:border-white/5 bg-slate-50/80 dark:bg-white/[0.02] flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+              >
+                <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+                  <span className={cn("text-[9px] font-bold uppercase tracking-wider px-2 py-0.5 rounded shrink-0", getEventBadgeStyle(log.type))}>
+                    {log.type}
+                  </span>
+                  {log.streamName && (
+                    <span className="text-[11px] font-semibold text-slate-800 dark:text-slate-200 shrink-0 truncate max-w-[160px]">
+                      {log.streamName}
+                    </span>
+                  )}
+                  <span className="text-xs text-slate-600 dark:text-slate-300 truncate sm:whitespace-normal">
+                    {log.message}
+                  </span>
+                </div>
+                <span className="text-[10px] text-slate-400 font-mono shrink-0">
+                  {format(new Date(log.timestamp), "MMM dd, HH:mm:ss")}
+                </span>
+              </div>
+            ))}
+            {filtered.length === 0 && (
+              <div className="py-10 text-center opacity-50">
+                <Clock className="w-7 h-7 mx-auto mb-2" />
+                <p className="text-[11px] uppercase tracking-widest font-bold">No matching events</p>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function LogsDialog({
+  onClose,
+  logs,
+  isAdmin,
+  onClear,
+}: {
+  key?: React.Key;
+  onClose: () => void;
+  logs: any[];
+  isAdmin: boolean;
+  onClear: () => void;
+}) {
+  const [filter, setFilter] = useState<"all" | "alerts" | "errors" | "recovery" | "system">("all");
+  const [search, setSearch] = useState("");
+  const filtered = useMemo(() => filterEventLogs(logs, filter, search), [logs, filter, search]);
+
   return (
     <div className="fixed inset-0 z-[120] flex items-center justify-center p-6">
       <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={onClose} className="absolute inset-0 bg-slate-900/60 dark:bg-black/90 backdrop-blur-md" />
-      <motion.div initial={{ opacity: 0, scale: 0.95, y: 20 }} animate={{ opacity: 1, scale: 1, y: 0 }} exit={{ opacity: 0, scale: 0.95, y: 20 }} className="relative w-full max-w-2xl bg-white dark:bg-[#1a1a1a] border border-slate-200 dark:border-white/10 rounded-3xl p-8 shadow-2xl flex flex-col max-h-[80vh]">
-        <div className="flex items-center justify-between mb-6">
+      <motion.div initial={{ opacity: 0, scale: 0.95, y: 20 }} animate={{ opacity: 1, scale: 1, y: 0 }} exit={{ opacity: 0, scale: 0.95, y: 20 }} className="relative w-full max-w-3xl bg-white dark:bg-[#1a1a1a] border border-slate-200 dark:border-white/10 rounded-3xl p-8 shadow-2xl flex flex-col max-h-[85vh]">
+        <div className="flex items-center justify-between mb-5">
           <div className="flex items-center gap-3">
             <div className="p-3 bg-blue-500/10 rounded-2xl"><List className="w-6 h-6 text-blue-500" /></div>
-            <h2 className="text-xl font-bold text-slate-900 dark:text-white">Activity Logs</h2>
+            <div>
+              <h2 className="text-xl font-bold text-slate-900 dark:text-white">Event Log</h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">{logs.length} recorded events</p>
+            </div>
           </div>
-          <button onClick={onClose} className="p-2 hover:bg-slate-100 dark:hover:bg-white/5 rounded-full transition-colors text-slate-400"><X className="w-5 h-5" /></button>
+          <div className="flex items-center gap-2">
+            {isAdmin && logs.length > 0 && (
+              <button
+                type="button"
+                onClick={onClear}
+                className="px-3 py-1.5 rounded-xl border border-rose-500/20 bg-rose-500/10 text-rose-500 text-xs font-semibold hover:bg-rose-500/20 transition-all flex items-center gap-1.5"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Clear
+              </button>
+            )}
+            <button onClick={onClose} className="p-2 hover:bg-slate-100 dark:hover:bg-white/5 rounded-full transition-colors text-slate-400"><X className="w-5 h-5" /></button>
+          </div>
         </div>
-        <div className="flex-1 overflow-y-auto space-y-3 pr-2 custom-scrollbar">
-          {logs.map((log) => (
+
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(["all", "alerts", "errors", "recovery", "system"] as const).map((tab) => (
+              <button
+                key={tab}
+                type="button"
+                onClick={() => setFilter(tab)}
+                className={cn(
+                  "px-3 py-1 rounded-lg text-[10px] font-bold uppercase tracking-wider border transition-all",
+                  filter === tab
+                    ? "bg-blue-600 border-blue-600 text-white"
+                    : "bg-slate-50 dark:bg-white/5 border-slate-200 dark:border-white/10 text-slate-500 dark:text-slate-400"
+                )}
+              >
+                {tab}
+              </button>
+            ))}
+          </div>
+
+          <div className="relative w-full sm:w-64">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search events..."
+              className="w-full bg-slate-50 dark:bg-black/40 border border-slate-200 dark:border-white/10 rounded-lg pl-8 pr-3 py-1.5 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-blue-500"
+            />
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-y-auto space-y-2.5 pr-2 custom-scrollbar">
+          {filtered.map((log) => (
             <div key={log.id} className="p-4 rounded-xl border border-slate-100 dark:border-white/5 bg-slate-50 dark:bg-white/[0.02]">
-              <div className="flex items-center justify-between mb-1">
-                <span className={cn(
-                  "text-[8px] font-bold uppercase tracking-[0.2em] px-2 py-0.5 rounded",
-                  log.type === 'alert' ? "bg-rose-500/10 text-rose-500" :
-                  log.type === 'recovery' ? "bg-emerald-500/10 text-emerald-500" :
-                  "bg-blue-500/10 text-blue-500"
-                )}>
-                  {log.type}
-                </span>
-                <span className="text-[10px] text-slate-400 font-mono">{format(new Date(log.timestamp), "MMM dd, HH:mm:ss")}</span>
+              <div className="flex items-center justify-between mb-1.5 gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className={cn("text-[9px] font-bold uppercase tracking-[0.15em] px-2 py-0.5 rounded shrink-0", getEventBadgeStyle(log.type))}>
+                    {log.type}
+                  </span>
+                  {log.streamName && (
+                    <span className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                      {log.streamName}
+                    </span>
+                  )}
+                </div>
+                <span className="text-[10px] text-slate-400 font-mono shrink-0">{format(new Date(log.timestamp), "MMM dd, HH:mm:ss")}</span>
               </div>
-              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed font-medium">{log.message}</p>
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed font-medium whitespace-pre-wrap">{log.message}</p>
             </div>
           ))}
-          {logs.length === 0 && (
+          {filtered.length === 0 && (
             <div className="py-20 text-center opacity-40">
               <Clock className="w-10 h-10 mx-auto mb-3" />
-              <p className="text-xs uppercase tracking-widest font-bold">No activity logs found</p>
+              <p className="text-xs uppercase tracking-widest font-bold">No event logs found</p>
             </div>
           )}
         </div>
@@ -2183,13 +2459,45 @@ function BackupRestorePanel({
     reader.onload = () => {
       try {
         const json = JSON.parse(String(reader.result || ""));
-        if (!json || typeof json !== "object" || Array.isArray(json)) {
+        let normalized: any = json;
+        if (Array.isArray(json)) {
+          normalized = { streams: json };
+        } else if (json && typeof json === "object") {
+          const isLegacySettings =
+            !json.settings &&
+            !json.contacts &&
+            !json.streams &&
+            (json.pushoverApiToken !== undefined ||
+              json.smtpHost !== undefined ||
+              json.twilioAccountSid !== undefined ||
+              Array.isArray(json.notificationContacts));
+          if (isLegacySettings) {
+            normalized = {
+              settings: {
+                pushoverAppToken: json.pushoverApiToken || "",
+                smtp: {
+                  host: json.smtpHost || "",
+                  port: Number(json.smtpPort) || 587,
+                  user: json.smtpUser || "",
+                  pass: json.smtpPass || "",
+                },
+                twilio: {
+                  accountSid: json.twilioAccountSid || "",
+                  authToken: json.twilioAuthToken || "",
+                  fromNumber: json.twilioFromNumber || "",
+                },
+              },
+              contacts: Array.isArray(json.notificationContacts) ? json.notificationContacts : [],
+            };
+          }
+        } else {
           throw new Error("Invalid backup JSON structure");
         }
-        if (!json.settings && !Array.isArray(json.contacts) && !Array.isArray(json.streams)) {
+
+        if (!normalized.settings && !Array.isArray(normalized.contacts) && !Array.isArray(normalized.streams)) {
           throw new Error("Backup file has no settings, alert contacts, or monitors");
         }
-        setParsedBackup(json);
+        setParsedBackup(normalized);
       } catch (err: any) {
         setParsedBackup(null);
         setFeedback({

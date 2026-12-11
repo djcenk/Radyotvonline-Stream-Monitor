@@ -9,3 +9,4 @@ coverage/
 .wwebjs_auth/
 .wwebjs_cache/
 temp_*.bin
+db.json

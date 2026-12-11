@@ -1,6 +1,7 @@
 import express from "express";
 import path from "path";
 import fs from "fs";
+import os from "os";
 import { execFile } from "child_process";
 import axios from "axios";
 import ffmpeg from "fluent-ffmpeg";
@@ -132,14 +133,15 @@ async function ensureAdmin() {
 }
 ensureAdmin();
 
-function logActivity(type: string, message: string, streamId?: string) {
-  const stream = db.streams.find(s => s.id === streamId);
+function logActivity(type: string, message: string, streamId?: string, streamNameOverride?: string) {
+  const stream = streamId ? db.streams.find(s => s.id.toString() === streamId.toString()) : undefined;
+  if (!Array.isArray(db.logs)) db.logs = [];
   db.logs.unshift({
     id: Date.now().toString() + "_" + Math.random().toString(36).substr(2, 5),
     type,
     message,
     streamId,
-    streamName: stream?.name || "System",
+    streamName: streamNameOverride || stream?.name || "System",
     timestamp: new Date().toISOString()
   });
   // Keep last 200 logs
@@ -317,7 +319,7 @@ async function initWhatsAppWeb() {
   wwbStatus = "connecting";
   wwbLoadingPercent = null;
   
-  const wwbDataPath = process.env.WWEBJS_DATA_PATH || path.join(process.cwd(), ".wwebjs_auth");
+  const wwbDataPath = process.env.WWEBJS_DATA_PATH || path.join(os.tmpdir(), "rto-wwebjs-auth");
   // Remove stale Chromium singleton locks left behind by prior containers/crashes
   const sessionDir = path.join(wwbDataPath, "session");
   for (const lockName of ["SingletonLock", "SingletonSocket", "SingletonCookie"]) {
@@ -329,9 +331,7 @@ async function initWhatsAppWeb() {
   }
 
   wwbClient = new Client({
-    authStrategy: new LocalAuth(
-      process.env.WWEBJS_DATA_PATH ? { dataPath: process.env.WWEBJS_DATA_PATH } : undefined
-    ),
+    authStrategy: new LocalAuth({ dataPath: wwbDataPath }),
     authTimeoutMs: 60000,
     puppeteer: {
       ...(process.env.PUPPETEER_EXECUTABLE_PATH
@@ -354,6 +354,7 @@ async function initWhatsAppWeb() {
     wwbStatus = "qr";
     wwbLoadingPercent = null;
     wwbQrCode = await qrcode.toDataURL(qr);
+    logActivity("system", "WhatsApp Web QR code generated — waiting for scan");
   });
 
   wwbClient.on('loading_screen', (percent: number, message: string) => {
@@ -371,6 +372,7 @@ async function initWhatsAppWeb() {
       wwbStatus = "authenticated";
     }
     wwbQrCode = null;
+    logActivity("system", "WhatsApp Web authenticated, loading session...");
   });
 
   wwbClient.on('ready', () => {
@@ -378,6 +380,7 @@ async function initWhatsAppWeb() {
     wwbStatus = "ready";
     wwbLoadingPercent = 100;
     wwbQrCode = null;
+    logActivity("system", "WhatsApp Web client connected and ready");
   });
 
   wwbClient.on('auth_failure', (msg: string) => {
@@ -386,6 +389,7 @@ async function initWhatsAppWeb() {
     wwbLoadingPercent = null;
     wwbQrCode = null;
     wwbClient = null;
+    logActivity("error", `WhatsApp Web authentication failed: ${msg}`);
   });
 
   wwbClient.on('disconnected', (reason: string) => {
@@ -394,6 +398,7 @@ async function initWhatsAppWeb() {
     wwbLoadingPercent = null;
     wwbQrCode = null;
     wwbClient = null;
+    logActivity("warning", `WhatsApp Web disconnected (${reason || "unknown reason"})`);
   });
 
   try {
@@ -494,6 +499,7 @@ async function sendAlert(stream: Stream, issue: string) {
           }, { timeout: 5000 });
         } catch (e: any) {
           console.error(`[Alert] Pushover failed for ${contact.name}:`, e.message);
+          logActivity("error", `Pushover delivery failed for ${contact.name}: ${e.message}`, stream.id);
         }
       }
     }
@@ -521,6 +527,7 @@ async function sendAlert(stream: Stream, issue: string) {
           });
         } catch (e: any) {
           console.error(`[Alert] Email failed for ${contact.email}:`, e.message);
+          logActivity("error", `Email delivery failed for ${contact.email}: ${e.message}`, stream.id);
         }
       }
     }
@@ -553,6 +560,7 @@ async function sendAlert(stream: Stream, issue: string) {
           console.log(`[Alert] WhatsApp Web sent to ${contact.whatsappNumber}`);
         } catch (e: any) {
           console.error(`[Alert] WhatsApp Web failed for ${contact.whatsappNumber}:`, e?.message || e);
+          logActivity("error", `WhatsApp Web delivery failed for ${contact.name || contact.whatsappNumber}: ${e?.message || e}`, stream.id);
         }
       }
     } else {
@@ -595,6 +603,7 @@ async function sendAlert(stream: Stream, issue: string) {
           }
         } catch (e: any) {
           console.error(`[Alert] WhatsApp Twilio failed for ${contact.whatsappNumber}:`, e.message);
+          logActivity("error", `WhatsApp Twilio delivery failed for ${contact.name || contact.whatsappNumber}: ${e.message}`, stream.id);
         }
       }
     }
@@ -722,6 +731,7 @@ async function checkStream(stream: Stream) {
     console.log(`[Monitor] Skipping check for paused stream: ${stream.name}`);
     return;
   }
+  const previousStatus = stream.status;
   console.log(`[Monitor] Starting check for: ${stream.name}`);
   stream.lastChecked = new Date().toISOString();
   await updateStreamStatus(stream.id, { 
@@ -729,7 +739,7 @@ async function checkStream(stream: Stream) {
     lastChecked: stream.lastChecked 
   });
 
-  const tempFile = path.join(process.cwd(), `temp_${stream.id}.bin`);
+  const tempFile = path.join(os.tmpdir(), `rto_temp_${stream.id}.bin`);
   let headerHints: { icyBitrate?: string; contentType?: string } = {};
 
   try {
@@ -1059,6 +1069,14 @@ async function checkStream(stream: Stream) {
           lastError: `Screen is ${blackResult!.avgBlackPercent}% black (threshold: ${blackThreshold}%)`
         });
 
+        if (previousStatus !== "black") {
+          logActivity(
+            "error",
+            `${issueLabel} detected (failure ${newCount}/${failureThreshold})`,
+            stream.id
+          );
+        }
+
         if (newCount >= failureThreshold) {
           sendAlert(stream, issueLabel);
         }
@@ -1071,6 +1089,14 @@ async function checkStream(stream: Stream) {
           lastError: undefined
         });
 
+        if (previousStatus !== "silent") {
+          logActivity(
+            "warning",
+            `Audio silence detected (${volumeResult ? `${volumeResult.maxVolume} dB` : "no audio"} < ${threshold} dB, failure ${newCount}/${failureThreshold})`,
+            stream.id
+          );
+        }
+
         if (newCount >= failureThreshold) {
           sendAlert(stream, "SILENT");
         }
@@ -1082,6 +1108,13 @@ async function checkStream(stream: Stream) {
           failureCount: 0,
           lastError: undefined
         });
+        if (previousStatus !== "online" && !wasInError) {
+          logActivity(
+            "recovery",
+            `Stream is online${volumeResult ? ` (${volumeResult.maxVolume} dB)` : ""}`,
+            stream.id
+          );
+        }
         if (wasInError) {
           sendAlert(stream, "RESOLVED");
         }
@@ -1100,6 +1133,14 @@ async function checkStream(stream: Stream) {
       lastError: error.message, 
       failureCount: newFailureCount 
     });
+
+    if (previousStatus !== "offline") {
+      logActivity(
+        "error",
+        `Stream offline: ${error.message} (failure ${newFailureCount}/${threshold})`,
+        stream.id
+      );
+    }
     
     if (newFailureCount >= threshold) {
       sendAlert(stream, "OFFLINE");
@@ -1266,6 +1307,7 @@ app.post("/api/streams", authenticateToken, async (req: any, res) => {
     };
     db.streams.push(newStream);
     saveDB();
+    logActivity("system", `Monitor added: ${newStream.name}`, newStream.id);
     res.json({ success: true, id: newStream.id });
     syncStreams();
   } catch (error: any) {
@@ -1276,16 +1318,20 @@ app.post("/api/streams", authenticateToken, async (req: any, res) => {
 app.put("/api/streams/bulk/pause", authenticateToken, async (req: any, res) => {
   const paused = !!req.body?.paused;
   try {
+    let affected = 0;
     db.streams.forEach((s: any) => {
       if (req.user.role === 'admin' || s.userId.toString() === req.user.id.toString()) {
         s.paused = paused;
+        s.status = paused ? "paused" : (s.status === "paused" ? "checking" : s.status);
         if (paused) {
           s.forceCheck = false;
         }
+        affected++;
       }
     });
     saveDB();
     await syncStreams();
+    logActivity("system", `${paused ? "Paused" : "Resumed"} all monitors (${affected} streams)`);
     res.json({ success: true, paused });
   } catch (error: any) {
     res.status(500).json({ error: error.message });
@@ -1303,6 +1349,7 @@ app.put("/api/streams/:id", authenticateToken, async (req: any, res) => {
       return res.status(403).json({ error: "Forbidden" });
     }
 
+    const wasPaused = !!db.streams[sIdx].paused;
     const fields = ['name', 'url', 'interval', 'sampleDuration', 'volumeThreshold', 'blackScreenDetection', 'blackThreshold', 'failureThreshold', 'alertSettings', 'paused', 'forceCheck'];
     fields.forEach(f => {
       if (data[f] !== undefined) {
@@ -1311,9 +1358,19 @@ app.put("/api/streams/:id", authenticateToken, async (req: any, res) => {
     });
     if (data.paused === true) {
       db.streams[sIdx].forceCheck = false;
+      db.streams[sIdx].status = "paused";
+    } else if (data.paused === false && wasPaused) {
+      db.streams[sIdx].status = "checking";
     }
 
     saveDB();
+    if (data.paused !== undefined && Boolean(data.paused) !== wasPaused) {
+      logActivity(
+        "system",
+        `${data.paused ? "Paused" : "Resumed"} monitor: ${db.streams[sIdx].name}`,
+        id
+      );
+    }
     res.json({ success: true });
     syncStreams();
   } catch (error: any) {
@@ -1331,8 +1388,10 @@ app.delete("/api/streams/:id", authenticateToken, async (req: any, res) => {
       return res.status(403).json({ error: "Forbidden" });
     }
 
+    const deletedName = db.streams[sIdx].name;
     db.streams.splice(sIdx, 1);
     saveDB();
+    logActivity("system", `Monitor removed: ${deletedName}`, id, deletedName);
     res.json({ success: true });
     syncStreams();
   } catch (error: any) {
@@ -1440,9 +1499,24 @@ app.get("/api/settings", authenticateToken, isAdmin, async (req, res) => {
   res.json(globalSettings);
 });
 
-// WhatsApp Web API
-app.get("/api/logs", authenticateToken, async (req, res) => {
-  res.json(db.logs);
+// Event Logs API
+app.get("/api/logs", authenticateToken, async (req: any, res) => {
+  const logs = Array.isArray(db.logs) ? db.logs : [];
+  if (req.user?.role === "admin") {
+    return res.json(logs);
+  }
+  const ownedIds = new Set(
+    db.streams
+      .filter((s: any) => s.userId?.toString() === req.user.id.toString())
+      .map((s: any) => s.id.toString())
+  );
+  res.json(logs.filter((l: any) => l.streamId && ownedIds.has(l.streamId.toString())));
+});
+
+app.delete("/api/logs", authenticateToken, isAdmin, async (_req, res) => {
+  db.logs = [];
+  saveDB();
+  res.json({ success: true });
 });
 
 app.get("/api/whatsapp/status", authenticateToken, isAdmin, (req, res) => {
@@ -1544,9 +1618,54 @@ app.get("/api/backup/export", authenticateToken, (req: any, res) => {
 
 app.post("/api/backup/import", authenticateToken, async (req: any, res) => {
   try {
-    const body = req.body;
-    if (!body || typeof body !== "object" || Array.isArray(body)) {
+    const rawBody = req.body;
+    if (!rawBody || typeof rawBody !== "object") {
       return res.status(400).json({ error: "Invalid backup payload" });
+    }
+
+    // Normalize legacy formats:
+    // 1) Legacy streams.json / streams_cleaned.json (top-level Array of streams)
+    // 2) Legacy settings.json (flat pushoverApiToken, smtpHost, notificationContacts, etc.)
+    let body: any = rawBody;
+    if (Array.isArray(rawBody)) {
+      body = { streams: rawBody };
+    } else if (
+      !rawBody.settings &&
+      !rawBody.contacts &&
+      !rawBody.streams &&
+      (rawBody.pushoverApiToken !== undefined ||
+        rawBody.smtpHost !== undefined ||
+        rawBody.twilioAccountSid !== undefined ||
+        Array.isArray(rawBody.notificationContacts))
+    ) {
+      const legacyPort = Number(rawBody.smtpPort);
+      body = {
+        mode: rawBody.mode,
+        includeSettings: rawBody.includeSettings,
+        includeContacts: rawBody.includeContacts,
+        includeStreams: rawBody.includeStreams,
+        settings: {
+          pushoverAppToken: typeof rawBody.pushoverApiToken === "string" ? rawBody.pushoverApiToken : undefined,
+          smtp:
+            rawBody.smtpHost || rawBody.smtpUser || rawBody.smtpPass || rawBody.smtpPort
+              ? {
+                  host: typeof rawBody.smtpHost === "string" ? rawBody.smtpHost : "",
+                  port: Number.isFinite(legacyPort) && legacyPort > 0 ? legacyPort : 587,
+                  user: typeof rawBody.smtpUser === "string" ? rawBody.smtpUser : "",
+                  pass: typeof rawBody.smtpPass === "string" ? rawBody.smtpPass : "",
+                }
+              : undefined,
+          twilio:
+            rawBody.twilioAccountSid || rawBody.twilioAuthToken || rawBody.twilioFromNumber
+              ? {
+                  accountSid: typeof rawBody.twilioAccountSid === "string" ? rawBody.twilioAccountSid : "",
+                  authToken: typeof rawBody.twilioAuthToken === "string" ? rawBody.twilioAuthToken : "",
+                  fromNumber: typeof rawBody.twilioFromNumber === "string" ? rawBody.twilioFromNumber : "",
+                }
+              : undefined,
+        },
+        contacts: Array.isArray(rawBody.notificationContacts) ? rawBody.notificationContacts : [],
+      };
     }
 
     const isUserAdmin = req.user?.role === "admin";
@@ -1603,10 +1722,10 @@ app.post("/api/backup/import", authenticateToken, async (req: any, res) => {
       const src = body.settings;
       const nextSettings: any = { ...(db.settings || {}) };
 
-      if (typeof src.ffmpegPath === "string" && src.ffmpegPath.trim()) {
+      if (typeof src.ffmpegPath === "string" && src.ffmpegPath.trim() && fs.existsSync(src.ffmpegPath.trim())) {
         nextSettings.ffmpegPath = src.ffmpegPath.trim();
       }
-      if (typeof src.ffprobePath === "string" && src.ffprobePath.trim()) {
+      if (typeof src.ffprobePath === "string" && src.ffprobePath.trim() && fs.existsSync(src.ffprobePath.trim())) {
         nextSettings.ffprobePath = src.ffprobePath.trim();
       }
       if (typeof src.pushoverAppToken === "string") {
@@ -1825,7 +1944,7 @@ async function startServer() {
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on http://localhost:${PORT}`);
     checkFfmpeg();
-    const wwbDataPath = process.env.WWEBJS_DATA_PATH || path.join(process.cwd(), ".wwebjs_auth");
+    const wwbDataPath = process.env.WWEBJS_DATA_PATH || path.join(os.tmpdir(), "rto-wwebjs-auth");
     const sessionDir = path.join(wwbDataPath, "session");
     if (fs.existsSync(sessionDir)) {
       console.log("[WhatsApp] Existing session found, auto-initializing...");
