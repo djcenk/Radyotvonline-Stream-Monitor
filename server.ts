@@ -18,6 +18,7 @@ import ffmpegPath from "ffmpeg-static";
 import ffprobePath from "ffprobe-static";
 import "dotenv/config";
 import { APP_BASE_PATH } from "./basePath.ts";
+import { ownerForImport, stringId, textField } from "./backupImport.ts";
 
 if (ffmpegPath) {
   ffmpeg.setFfmpegPath(ffmpegPath);
@@ -1756,6 +1757,9 @@ app.post("/api/backup/import", authenticateToken, async (req: any, res) => {
     // 2. Import Alert Contacts
     const contactIdMap = new Map<string, string>();
     let importedContactsCount = 0;
+    const knownUserIds = new Set<string>(
+      (db.users || []).map((u: any) => (u?.id == null ? "" : String(u.id))).filter(Boolean)
+    );
 
     if (includeContacts && Array.isArray(body.contacts)) {
       if (mode === "replace") {
@@ -1769,10 +1773,8 @@ app.post("/api/backup/import", authenticateToken, async (req: any, res) => {
         const name = typeof raw.name === "string" ? raw.name.trim() : "";
         if (!name) continue;
 
-        const originalId = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : "";
-        const targetUserId = isUserAdmin && typeof raw.userId === "string" && raw.userId.trim()
-          ? raw.userId.trim()
-          : reqUserId;
+        const originalId = stringId(raw.id);
+        const targetUserId = ownerForImport(isUserAdmin, reqUserId, raw.userId, knownUserIds);
 
         const existingIdx = originalId
           ? db.contacts.findIndex((c: any) => c.id.toString() === originalId)
@@ -1784,15 +1786,16 @@ app.post("/api/backup/import", authenticateToken, async (req: any, res) => {
 
         const cleanFields = {
           name,
-          email: typeof raw.email === "string" ? raw.email.trim() : "",
-          pushoverKey: typeof raw.pushoverKey === "string" ? raw.pushoverKey.trim() : "",
-          whatsappNumber: typeof raw.whatsappNumber === "string" ? raw.whatsappNumber.trim() : "",
+          email: textField(raw, ["email", "mail"]),
+          pushoverKey: textField(raw, ["pushoverKey", "pushoverUserKey", "userKey"]),
+          whatsappNumber: textField(raw, ["whatsappNumber", "whatsapp", "phone"]),
         };
 
         if (canUpdateExisting) {
           db.contacts[existingIdx] = {
             ...db.contacts[existingIdx],
             ...cleanFields,
+            userId: targetUserId,
           };
           contactIdMap.set(originalId, db.contacts[existingIdx].id.toString());
         } else {
@@ -1819,7 +1822,8 @@ app.post("/api/backup/import", authenticateToken, async (req: any, res) => {
       if (!ch || typeof ch !== "object") return undefined;
       const rawIds = Array.isArray(ch.contactIds) ? ch.contactIds : [];
       const mappedIds = rawIds
-        .filter((id: any) => typeof id === "string" && id.trim())
+        .map((id: unknown) => stringId(id))
+        .filter(Boolean)
         .map((id: string) => contactIdMap.get(id) || id);
       return {
         contactIds: Array.from(new Set(mappedIds)),
@@ -1839,10 +1843,8 @@ app.post("/api/backup/import", authenticateToken, async (req: any, res) => {
         const name = typeof raw.name === "string" ? raw.name.trim() : "";
         if (!name || !isValidStreamUrl(raw.url)) continue;
 
-        const originalId = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : "";
-        const targetUserId = isUserAdmin && typeof raw.userId === "string" && raw.userId.trim()
-          ? raw.userId.trim()
-          : reqUserId;
+        const originalId = stringId(raw.id);
+        const targetUserId = ownerForImport(isUserAdmin, reqUserId, raw.userId, knownUserIds);
 
         const existingIdx = originalId
           ? db.streams.findIndex((s: any) => s.id.toString() === originalId)
@@ -1879,6 +1881,7 @@ app.post("/api/backup/import", authenticateToken, async (req: any, res) => {
           db.streams[existingIdx] = {
             ...db.streams[existingIdx],
             ...cleanStreamConfig,
+            userId: targetUserId,
             status: paused ? "paused" : db.streams[existingIdx].status || "checking",
           };
         } else {
